@@ -1,4 +1,4 @@
-"""Phase 4: LLM enrichment with Google Gemini 3.5 Flash-Lite (direct or Batch API).
+"""Phase 4: LLM enrichment. Gemini 3.5 Flash-Lite by default, any other model through ai.py.
 
 The goal is NOT to think for the downstream agent (that will be a stronger
 model). It is to sort, label and map the library so that agent finds things
@@ -11,7 +11,7 @@ fast. Three kinds of request, all returning JSON that follows a fixed schema:
 
 Every request has a content hash: re-running only pays for what changed, so
 existing cards (including earlier Haiku cards) are never re-run unless changed.
-Batches cost 50% of normal prices; `--now` runs direct calls 8 at a time.
+Batches (Gemini only) cost 50% of normal prices; `--now` runs direct calls 8 at a time.
 
 Files
   data/books/<id>/enrich/{figures,chapters,book}.jsonl   results
@@ -29,14 +29,15 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import ai
 from .catalog import load_catalog
 from .chunk import load_chunks
-from .config import BOOKS_DIR, DATA, get_secret
+from .config import BOOKS_DIR, DATA
 
-MODEL = "gemini-3.5-flash-lite"
-THINKING_LEVEL = "MINIMAL"  # prevents hidden thinking tokens inflating output spend
+MODEL = ai.MODEL
+THINKING_LEVEL = ai.THINKING_LEVEL
 # $ per million tokens (standard paid tier; Batch API is 50% off).
-PRICE_IN, PRICE_OUT, BATCH_DISCOUNT = 0.30, 2.50, 0.5
+BATCH_DISCOUNT = 0.5
 # Historical pricing for usage.jsonl rows written before the Gemini swap (no "model" field).
 _MODEL_PRICES = {
     "gemini-3.5-flash-lite": (0.30, 2.50),
@@ -63,13 +64,15 @@ _TERMINAL_STATES = {
 
 
 def client():
-    """Paid Gemini client. Key from GEMINI_API_KEY, else from .env (gitignored). Never printed."""
-    from google import genai
+    """Client for the summary model (see ai.py)."""
+    return ai.client()
 
-    key = get_secret("GEMINI_API_KEY")
-    if not key:
-        raise RuntimeError("No GEMINI_API_KEY: set GEMINI_API_KEY or add it to .env in the project root")
-    return genai.Client(api_key=key)
+
+def _batch_client():
+    if ai.CUSTOM:
+        raise RuntimeError("The half-price batch route only works with Gemini. With your own AI_BASE_URL, "
+                           "use `books build --yes`, or `books enrich submit --now --yes`.")
+    return ai.client()
 
 
 # ---------------------------------------------------------------- schemas
@@ -381,25 +384,8 @@ def estimate(items: list[Item]) -> dict:
 # ---------------------------------------------------------------- Gemini request helpers
 
 
-def _call_direct(api, params: dict, system: str = SYSTEM):
-    from google.genai import types
-
-    parts = [
-        types.Part.from_bytes(data=base64.standard_b64decode(img["data"]), mime_type=img["media_type"])
-        for img in params.get("images", [])
-    ]
-    parts.append(types.Part.from_text(text=params["task"]))
-    return api.models.generate_content(
-        model=MODEL,
-        contents=parts,
-        config=types.GenerateContentConfig(
-            system_instruction=system,
-            response_mime_type="application/json",
-            response_json_schema=params["schema"],
-            max_output_tokens=params["max_tokens"],
-            thinking_config=types.ThinkingConfig(thinking_level=THINKING_LEVEL),
-        ),
-    )
+def _call_direct(api, params: dict, system: str = SYSTEM) -> ai.Reply:
+    return ai.call(api, params, system)
 
 
 def _batch_jsonl_line(it: Item) -> str:
@@ -439,7 +425,7 @@ def submit(items: list[Item], max_mb: int = 150) -> list[str]:
     """Send items as one or more Gemini Batch API jobs (50% off standard pricing)."""
     from google.genai import types
 
-    api = client()
+    api = _batch_client()
     jobs = load_jobs()
     ids, groups, group, size = [], [], [], 0
     for it in items:
@@ -485,7 +471,7 @@ def submit(items: list[Item], max_mb: int = 150) -> list[str]:
 
 def collect(wait: bool = False, poll_seconds: int = 30) -> list[dict]:
     """Download results of finished Gemini batch jobs into the books' enrich/ files."""
-    api = client()
+    api = _batch_client()
     reports = []
     while True:
         jobs = load_jobs()
@@ -505,8 +491,13 @@ def collect(wait: bool = False, poll_seconds: int = 30) -> list[dict]:
         time.sleep(poll_seconds)
 
 
+def price_known(model: str = MODEL) -> bool:
+    return model in _MODEL_PRICES
+
+
 def _cost(tin: int, tout: int, mode: str, model: str = MODEL) -> float:
-    pin, pout = _MODEL_PRICES.get(model, (PRICE_IN, PRICE_OUT))
+    """0 for models whose price we don't know: callers show tokens instead."""
+    pin, pout = _MODEL_PRICES.get(model, (0.0, 0.0))
     return (tin * pin + tout * pout) / 1e6 * (BATCH_DISCOUNT if mode == "batch" else 1.0)
 
 
@@ -573,7 +564,7 @@ def _store(api, job: dict, batch, state: str) -> dict:
 
 
 def run_now(items: list[Item], workers: int = 8, progress=None) -> dict:
-    """Direct (non-batch) Gemini calls, `workers` at a time, at full price."""
+    """Direct (non-batch) calls, `workers` at a time, at full price."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     api = client()
@@ -589,12 +580,8 @@ def run_now(items: list[Item], workers: int = 8, progress=None) -> dict:
             except Exception as exc:
                 failed.append(f"{it.book}:{it.key} {type(exc).__name__}: {str(exc)[:120]}")
                 continue
-            u = resp.usage_metadata
-            i = (u.prompt_token_count or 0) if u else 0
-            o = (u.candidates_token_count or 0) if u else 0
-            th = (u.thoughts_token_count or 0) if u else 0
-            stop = str(resp.candidates[0].finish_reason) if resp.candidates else "UNKNOWN"
-            err, i_b, o_b = _save_payload(info, it.custom_id, resp.text or "", i, o, th, stop, "now", "direct", usage_log)
+            err, i_b, o_b = _save_payload(info, it.custom_id, resp.text, resp.tokens_in, resp.tokens_out,
+                                          resp.thoughts, resp.stop, "now", "direct", usage_log)
             usage_log.flush()
             tin, tout = tin + i_b, tout + o_b
             if err:
@@ -608,7 +595,7 @@ def run_now(items: list[Item], workers: int = 8, progress=None) -> dict:
 
 
 def cancel_open_batches() -> list[str]:
-    api = client()
+    api = _batch_client()
     ids = [j["batch_id"] for j in load_jobs() if j["status"] != "collected"]
     for batch_id in ids:
         api.batches.cancel(name=batch_id)

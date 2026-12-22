@@ -151,7 +151,7 @@ def sample_passages() -> list[dict]:
 
 
 def _ask(requests: list[dict], kind: str, workers: int = 8, progress=None) -> dict[str, dict]:
-    """requests: {key, task, schema, max_tokens}. Direct Gemini Flash-Lite calls, logged to data/evals/usage.jsonl."""
+    """requests: {key, task, schema, max_tokens}. Direct calls to the summary model, logged to data/evals/usage.jsonl."""
     api = en.client()
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
     out, cost = {}, 0.0
@@ -171,17 +171,13 @@ def _ask(requests: list[dict], kind: str, workers: int = 8, progress=None) -> di
             except Exception as exc:
                 out[r["key"]] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
                 continue
-            u = resp.usage_metadata
-            tin = (u.prompt_token_count or 0) if u else 0
-            tout = (u.candidates_token_count or 0) if u else 0
-            th = (u.thoughts_token_count or 0) if u else 0
-            billed_out = tout + th
-            stop = str(resp.candidates[0].finish_reason) if resp.candidates else "UNKNOWN"
+            tin, th, stop = resp.tokens_in, resp.thoughts, resp.stop
+            billed_out = resp.tokens_out + th
             cost += en._cost(tin, billed_out, "now")
             log.write(json.dumps({"kind": kind, "model": en.MODEL, "key": r["key"], "input": tin,
                                   "output": billed_out, "thoughts": th, "stop": stop}) + "\n")
             try:
-                out[r["key"]] = json.loads(resp.text or "") if stop in ("STOP", "FinishReason.STOP") else {"error": stop}
+                out[r["key"]] = json.loads(resp.text) if stop in ("STOP", "FinishReason.STOP") else {"error": stop}
             except json.JSONDecodeError:
                 out[r["key"]] = {"error": "bad json"}
             if progress:

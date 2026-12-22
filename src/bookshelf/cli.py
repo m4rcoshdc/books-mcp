@@ -29,13 +29,17 @@ def build(
     books build --yes   the full build: extract, figure data, chunk, index, summaries, concept map
     Without --yes       stops short of the summaries and shows what they will cost
     Add a new book:  books build NEW_ID --yes"""
+    from . import ai
     from . import embed as emb
     from . import enrich as en
     from . import index as ix
     from . import library as lib
     from . import server
 
-    if (yes or not no_embed) and not emb.ready():
+    if yes and ai.problem():
+        typer.secho(ai.problem(), fg="red", err=True)
+        raise typer.Exit(1)
+    if not no_embed and not emb.ready():
         typer.secho("No GEMINI_API_KEY found. Connect Gemini first: copy .env.example to .env, paste your key "
                     "(https://aistudio.google.com/apikey), then run `books build --yes`.", fg="red", err=True)
         raise typer.Exit(1)
@@ -61,21 +65,32 @@ def build(
         typer.echo(f"  {book['id']:<45} {r.status:<9}" + (f" {r.error}" if r.status == "failed" else ""))
     ids = [b["id"] for b in targets if ex.load_manifest(b["id"])]
 
+    missing = 0  # summaries still to write when the build ends
+
     def paid(kind):
+        nonlocal missing
         items = en.pending(kind, ids)
-        usd = en.estimate(items)["usd_batch"] * 2
+        e = en.estimate(items)
+        usd = e["usd_batch"] * 2
+        price = f"~${usd:.2f}" if en.price_known() else (
+            f"~{e['input_tokens']:,} tokens in, ~{e['output_tokens']:,} out at {en.MODEL}'s price")
         if not items:
             typer.echo(f"  {kind}: nothing pending")
             return 0.0
         if not yes:
-            typer.echo(f"  {kind}: {len(items)} requests, ~${usd:.2f} (skipped: add --yes)")
+            missing += len(items)
+            typer.echo(f"  {kind}: {len(items)} requests, {price} (skipped: add --yes)")
             return usd
-        typer.echo(f"  {kind}: {len(items)} requests, ~${usd:.2f}")
+        typer.echo(f"  {kind}: {len(items)} requests, {price}")
         r = en.run_now(items, progress=lambda d, t, c: typer.echo(f"\r    {d}/{t}  ${c:.3f}   ", nl=False))
-        typer.echo(f"\n    {r['succeeded']} stored, {len(r['failed'])} failed, ${r['usd']:.3f}")
+        typer.echo(f"\n    {r['succeeded']} stored, {len(r['failed'])} failed, "
+                   + (f"${r['usd']:.3f}" if en.price_known() else f"{r['input_tokens']:,} tokens in, {r['output_tokens']:,} out"))
+        for f in r["failed"][:5]:
+            typer.secho(f"    ! {f}", fg="yellow")
+        missing += len(r["failed"])
         return 0.0
 
-    step("figure descriptions (Gemini)")
+    step(f"figure descriptions ({en.MODEL})")
     pending_usd = paid("figure")
 
     step("chunk")
@@ -94,7 +109,7 @@ def build(
         raise typer.Exit(1)
     typer.echo(f"\n  {stats}")
 
-    step("chapter and book cards (Gemini)")
+    step(f"chapter and book cards ({en.MODEL})")
     pending_usd += paid("chapter")
     pending_usd += paid("book")
 
@@ -112,8 +127,9 @@ def build(
         typer.echo(f"\n  {r}")
 
     step("done")
-    if pending_usd:
-        typer.echo(f"NOT FINISHED: the summaries are still missing (~${pending_usd:.2f}). Run `books build --yes` to complete the build.")
+    if missing:
+        cost = f" (~${pending_usd:.2f})" if pending_usd else ""
+        typer.echo(f"NOT FINISHED: {missing} summaries are still missing{cost}. Run `books build --yes` to complete the build.")
     typer.echo("Next: `books mcp --config` (connect Claude Desktop and other MCP apps), `books skill` (Claude Code)"
                + (", and restart the server you had running." if restart else "."))
 
@@ -357,7 +373,7 @@ def serve(
     server.run(log=typer.echo)
 
 
-enrich_app = typer.Typer(no_args_is_help=True, help="Phase 4: index figures, chapters and books with Gemini Flash-Lite (batch).")
+enrich_app = typer.Typer(no_args_is_help=True, help="Phase 4: index figures, chapters and books with a small LLM (batch).")
 app.add_typer(enrich_app, name="enrich")
 _KINDS = ["figure", "chapter", "book"]
 
@@ -482,7 +498,7 @@ def _money(n, t, c):
 
 @eval_app.command("questions")
 def eval_questions(yes: bool = typer.Option(False, "--yes", help="Actually send (without it: estimate only)")):
-    """Build the test set: Gemini writes one question per sampled passage (only missing ones)."""
+    """Build the test set: the summary model writes one question per sampled passage (only missing ones)."""
     from . import evals as ev
 
     r = ev.build_questions(send=yes, progress=_money)
@@ -493,7 +509,7 @@ def eval_questions(yes: bool = typer.Option(False, "--yes", help="Actually send 
 
 @eval_app.command("judge")
 def eval_judge(yes: bool = typer.Option(False, "--yes", help="Actually send (without it: estimate only)")):
-    """Gemini grades every mode's top 5 (only pairs not judged before)."""
+    """The summary model grades every mode's top 5 (only pairs not judged before)."""
     from . import evals as ev
 
     qs = ev.eval_set()

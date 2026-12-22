@@ -39,7 +39,7 @@ It runs on your computer, with your books and your own API key. There's no servi
 ## Get started
 
 You need [uv](https://docs.astral.sh/uv/) (it installs Python and everything else), [Calibre](https://calibre-ebook.com)
-with a library of books, and a [Gemini API key](https://aistudio.google.com/apikey) to build and search your library.
+with a library of **DRM-free** books, and a [Gemini API key](https://aistudio.google.com/apikey) to build and search your library.
 
 **1. Download it**
 
@@ -52,14 +52,23 @@ uv sync
 **2. Add your Calibre library.** Copy the whole library folder (the one with `metadata.db` in it) into this folder and
 name it `books`. Or leave it where it is and set `BOOKS_LIBRARY` to its path in `.env` (next step). Your library is only ever read, never changed.
 
-**3. Connect it to Gemini.** The build uses Google's models to read your books, so this comes first. Create a
-[Gemini API key](https://aistudio.google.com/apikey) with billing turned on, copy `.env.example` to `.env`, and paste the key into it:
+**3. Connect the AI models.** The build uses them to read your books, so this comes first. Copy `.env.example` to `.env`
+(git ignores it), create a [Gemini API key](https://aistudio.google.com/apikey) with billing turned on, and paste it in:
 
 ```
 GEMINI_API_KEY=your-key-here
 ```
 
-Git ignores that file.
+That's enough to run everything. **Want another model to write the summaries?** Add these three lines, here with Claude Haiku:
+
+```
+AI_API_KEY=your-anthropic-key
+AI_MODEL=claude-haiku-5-5
+AI_BASE_URL=https://api.anthropic.com/v1
+```
+
+Any provider with an OpenAI-compatible API should work: OpenAI, OpenRouter, a local model through Ollama and so on. The model needs to
+be able to see images, because it also reads your books' charts. `.env.example` has the common addresses.
 
 **4. Build your library**
 
@@ -121,23 +130,24 @@ and what you've finished.
 
 ## What it costs
 
-The code is free. You pay Google directly for what your library uses. At the prices of December 2026:
+The code is free. You pay the AI provider directly for what your library uses. At the prices of December 2026:
 
 | | Cost |
 |---|---|
 | Making books searchable | About $0.03 per book, once |
-| Summaries, figure data, concept map | About $0.33 per book, once |
+| Summaries, figure data, concept map | About $0.33 per book, once, with the default model |
 | Each search | A tiny fraction of a cent |
 
 These are estimates from my 24 books (about 9,900 passages); long or chart-heavy books cost more. Re-runs only pay for
-what changed. Summaries cost half as much through the slower batch route: `uv run books enrich submit --kind chapter --yes`
+what changed. With Gemini, summaries cost half as much through the slower batch route: `uv run books enrich submit --kind chapter --yes`
 (also `figure` and `book`), then `uv run books enrich collect --wait`.
 
 ## Privacy
 
 - **Your books stay in your folder.** `books/`, `data/` (which holds their full text) and `.env` are all ignored by git.
   Never commit or publish them.
-- **Building sends text to Google.** The build sends your books' passages, chapters and figures to the Gemini API. **Use a key with billing turned on:** on the free tier, [Google's terms](https://ai.google.dev/gemini-api/terms)
+- **Building sends text to the AI provider.** Passages go to the Gemini API for search. Chapters and figures go to the model that
+  writes the summaries: Gemini too, unless you choose another. **Use a Gemini key with billing turned on:** on the free tier, [Google's terms](https://ai.google.dev/gemini-api/terms)
   let it use what you send to improve its products.
 - **Chatting sends passages to your AI app.** Whatever the agent reads goes to the company behind it, like anything
   else you type there.
@@ -156,7 +166,7 @@ Calibre library → chapters → ~400-word passages → search index → summari
 | Extract | Tries every format you have of a book (EPUB, PDF, MOBI, AZW3) and keeps the one that splits best into chapters |
 | Chunk | Cuts ~400-word passages that never cross a chapter. Each gets a stable id, which is its citation |
 | Index | One SQLite file: keyword search (FTS5) plus vectors (sqlite-vec), merged with Reciprocal Rank Fusion |
-| Enrich | A small, cheap model (Gemini 3.5 Flash-Lite) writes the figure data, chapter cards and book cards |
+| Enrich | A small, cheap model writes the figure data, chapter cards and book cards |
 | Access | The MCP server and the commands are thin layers over the same functions, so they give the same answers |
 
 The small model only *labels and sorts*, so that the strong model you talk to can find things quickly. Its summaries can
@@ -164,19 +174,21 @@ be wrong, which is why agents are told to use them for navigation and quote only
 
 ### Which models it uses
 
-One Gemini key covers both. There's nothing to choose or install:
-
-| Job | Model | When it runs |
+| Job | Model | Can you change it? |
 |---|---|---|
-| Search by meaning | `gemini-embedding-001` | During the build, and once per search |
-| Summaries, chapter and book cards, figure data | `gemini-3.5-flash-lite` | During the build |
+| Summaries, chapter and book cards, figure data | Gemini 3.5 Flash-Lite by default | **Yes, use any model you like** |
+| Search by meaning | `gemini-embedding-001` | No, search is built and tested around it |
 
 The summaries are what make the agent a good reading partner. They tell it what each book argues, which chapter to open and what
 a chart shows, and the concept map is built from them.
 
-You don't need an expensive model for this. The cards for my own 24 books were written by another small one, Claude Haiku 5.5,
-for **$1.96 in total**: 857 figures, 923 chapter cards and 24 book cards. The tool has since moved to Gemini
-so that a single key does everything.
+**A cheap model is enough.** I've run this with two:
+
+- **Claude Haiku 5.5** wrote the cards for all 24 of my books for **$1.96 in total**: 857 figures, 923 chapter cards and 24 book cards.
+- **Gemini 3.5 Flash-Lite** is the default now, so that one key does everything. It costs about $0.33 per book.
+
+Other providers haven't been tested yet. Every card is checked before it's saved, and anything a model gets wrong is reported so you can
+run the build again.
 
 ### From PyTorch to Gemini
 
@@ -226,7 +238,8 @@ with fixes for my books; replace its contents with `{}`. Entries for books you d
 
 | Setting | Default | |
 |---|---|---|
-| `GEMINI_API_KEY` | none (required) | Building and searching your library |
+| `GEMINI_API_KEY` | none (required) | Search, and the summaries by default |
+| `AI_API_KEY`, `AI_MODEL`, `AI_BASE_URL` | Gemini 3.5 Flash-Lite | Another model for the summaries |
 | `BOOKS_LIBRARY` | `./books` | Your Calibre library |
 | `BOOKS_DATA` | `./data` | Everything the tool generates; delete it to start over |
 
