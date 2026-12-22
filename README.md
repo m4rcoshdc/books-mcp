@@ -27,8 +27,8 @@ had existed, I'd have used it instead of building it.
 So this gives the agent what a good reading partner needs:
 
 - **The real text.** Quotes come from the passage itself, never from a summary or the model's memory.
-- **A way to find things.** Search works by keyword *and* by meaning, and across languages: ask in English, find the
-  passage in a Portuguese book.
+- **A way to find things.** Search works by keyword *and* by meaning, so you don't need to remember the book's exact words.
+- **More than one language.** Ask in Portuguese and find the passage in an English book, or the other way around.
 - **A map.** Chapter summaries and a concept map show where an idea appears in other books, including ones you
   wouldn't have thought to open.
 - **Eyes for charts.** Figures and tables are written out as data, so they can be searched and discussed too.
@@ -177,7 +177,7 @@ be wrong, which is why agents are told to use them for navigation and quote only
 | Job | Model | Can you change it? |
 |---|---|---|
 | Summaries, chapter and book cards, figure data | Gemini 3.5 Flash-Lite by default | **Yes, use any model you like** |
-| Search by meaning | `gemini-embedding-001` | No, search is built and tested around it |
+| Search by meaning | `gemini-embedding-001` | No. It's what makes search [work across languages](#one-library-many-languages) |
 
 The summaries are what make the agent a good reading partner. They tell it what each book argues, which chapter to open and what
 a chart shows, and the concept map is built from them.
@@ -189,6 +189,28 @@ a chart shows, and the concept map is built from them.
 
 Other providers haven't been tested yet. Every card is checked before it's saved, and anything a model gets wrong is reported so you can
 run the build again.
+
+### One library, many languages
+
+My shelf mixes English and Portuguese, so search has to work across both.
+
+Keyword search can't: it looks for the same words, and a translated idea has different ones. That's the job of the embedding
+model. It places passages by what they *mean*, so the same idea lands in nearly the same spot in either language. For example, this
+question in Portuguese ("how delays make a system unstable"):
+
+```bash
+uv run books search "como atrasos deixam um sistema instável"
+```
+
+brings up, as its first result, the passage about delays in the English edition of *Thinking in Systems*. Nothing gets translated along the way.
+
+Google's `gemini-embedding-001` is very good at this. In my tests with English questions about Portuguese passages, search by
+meaning put the right passage **first in 4 out of 5**, and in the top 10 every time. Keyword search found 1 of the 5. The newer
+`gemini-embedding-2` also got only 1 of 5 into the top 5, which is a big part of why I didn't choose it. Five questions is a
+small test, but it matches what I see when I use it.
+
+The model is multilingual, so other languages should work too, but I've only tested English and Portuguese.
+Quotes always stay in the book's original language, and the summaries are written in English.
 
 ### From PyTorch to Gemini
 
@@ -213,7 +235,7 @@ instead of guessing:
 The biggest gain is on reworded questions, which is how people actually ask about a book they half remember. The trade-off
 is real, though: passages now go to Google when you build, where before they never left the laptop.
 
-Newer wasn't automatically better, either. `gemini-embedding-2` scored *lower* than the older model on this library (85% in the top 5).
+Newer wasn't automatically better, either. `gemini-embedding-2` scored *lower* than the older model on this library (85% in the top 5), and struggled across languages.
 
 The test questions were written by an AI from the passages themselves, so they're cleaner than real ones. Treat these
 numbers as a comparison, not a promise. You can run the same test on your own books:
