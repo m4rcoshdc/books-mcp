@@ -39,7 +39,7 @@ It runs on your computer, with your books and your own API key. There's no servi
 ## Get started
 
 You need [uv](https://docs.astral.sh/uv/) (it installs Python and everything else), [Calibre](https://calibre-ebook.com)
-with a library of **DRM-free** books, and a [Gemini API key](https://aistudio.google.com/apikey) for search by meaning.
+with a library of books, and a [Gemini API key](https://aistudio.google.com/apikey) for search by meaning.
 
 **1. Download it**
 
@@ -151,11 +151,27 @@ Calibre library → chapters → ~400-word passages → search index → summari
 | Extract | Tries every format you have of a book (EPUB, PDF, MOBI, AZW3) and keeps the one that splits best into chapters |
 | Chunk | Cuts ~400-word passages that never cross a chapter. Each gets a stable id, which is its citation |
 | Index | One SQLite file: keyword search (FTS5) plus vectors (sqlite-vec), merged with Reciprocal Rank Fusion |
-| Enrich | A small, cheap model writes the figure data, chapter cards and book cards |
+| Enrich | A small, cheap model (Gemini 3.5 Flash-Lite) writes the figure data, chapter cards and book cards |
 | Access | The MCP server and the commands are thin layers over the same functions, so they give the same answers |
 
 The small model only *labels and sorts*, so that the strong model you talk to can find things quickly. Its summaries can
 be wrong, which is why agents are told to use them for navigation and quote only from `read`.
+
+### Which models it uses
+
+One Gemini key covers both. There's nothing to choose or install:
+
+| Job | Model | When it runs |
+|---|---|---|
+| Search by meaning | `gemini-embedding-001` | `books build`, and once per search |
+| Summaries, chapter and book cards, figure data | `gemini-3.5-flash-lite` | Only with `books build --yes` |
+
+**The summaries are optional.** Searching, reading and citing passages work without them. They're worth it, though: they're
+what tells the agent what each book argues, which chapter to open and what a chart shows, and the concept map is built from them.
+
+You don't need an expensive model for this. The cards for my own 24 books were written by another small one, Claude Haiku 5.5,
+for **$1.96 in total**: 857 figures, 923 chapter cards and 24 book cards. The tool has since moved to Gemini
+so that a single key does everything.
 
 ### From PyTorch to Gemini
 
