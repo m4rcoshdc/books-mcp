@@ -7,14 +7,27 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "beautifulsoup4>=4.12",
+    "fastmcp>=2.0.0",
+    "google-genai>=1.0.0",
     "lxml>=5.0",
     "markdownify>=0.13",
+    "numpy>=1.26",
     "pymupdf>=2.1",
-    "sentence-transformers>=6.3.0",
     "sqlite-vec>=0.1.9",
     "typer>=0.12",
-    "torch>=2.15",  # direct so [tool.uv.sources] can point it at the CUDA index
+]
+
+[project.optional-dependencies]
+# Only for hosting your own copy on Google Cloud (`books publish`, the Dockerfile).
+cloud = [
+    "google-cloud-firestore>=2.19.0",
+    "google-cloud-storage>=2.18.0",
+]
+# The first version's local models (bge-m3 on PyTorch). Nothing in src/ uses these any more.
+legacy = [
     "anthropic>=2.12.0",
+    "sentence-transformers>=6.3.0",
+    "torch>=2.15",
 ]
 
 [project.scripts]
@@ -23,17 +36,6 @@ books = "bookshelf.cli:app"
 [tool.uv]
 # Hard links from uv's cache fail here with os error 396 (OneDrive cloud files).
 link-mode = "copy"
-
-# PyTorch: the CUDA build on Windows and Linux (embeds ~20x faster on an NVIDIA GPU,
-# and still runs on CPU without one); the regular build on macOS (no CUDA there).
-# No NVIDIA GPU and want a much smaller install? Delete these two blocks and run `uv sync`.
-[tool.uv.sources]
-torch = [{ index = "pytorch-cu132", marker = "sys_platform != 'darwin'" }]
-
-[[tool.uv.index]]
-name = "pytorch-cu132"
-url = "https://download.pytorch.org/whl/cu132"
-explicit = true
 
 [build-system]
 requires = ["hatchling"]

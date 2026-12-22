@@ -1,4 +1,4 @@
-"""Phase 4: LLM enrichment with Claude Haiku 5.5 through the Message Batches API.
+"""Phase 4: LLM enrichment with Google Gemini 3.5 Flash-Lite (direct or Batch API).
 
 The goal is NOT to think for the downstream agent (that will be a stronger
 model). It is to sort, label and map the library so that agent finds things
@@ -9,20 +9,21 @@ fast. Three kinds of request, all returning JSON that follows a fixed schema:
            chunk ids, concepts, entities, stated numbers/dates, questions answered
   book     the book's chapter cards -> summary, thesis, structure, top concepts
 
-Every request has a content hash: re-running only pays for what changed.
-Batches cost 50% of normal prices; results usually arrive within an hour.
+Every request has a content hash: re-running only pays for what changed, so
+existing cards (including earlier Haiku cards) are never re-run unless changed.
+Batches cost 50% of normal prices; `--now` runs direct calls 8 at a time.
 
 Files
-  data/books/<id>/enrich/{figures,chapters}.jsonl, book.json   results
-  data/enrich/jobs.jsonl                                        submitted batches
-  data/enrich/usage.jsonl                                       tokens + cost per request
+  data/books/<id>/enrich/{figures,chapters,book}.jsonl   results
+  data/enrich/jobs.jsonl                                 submitted batches
+  data/enrich/usage.jsonl                                tokens + cost per request
 """
 
 import base64
 import hashlib
 import json
-import os
 import re
+import tempfile
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -30,11 +31,18 @@ from pathlib import Path
 
 from .catalog import load_catalog
 from .chunk import load_chunks
-from .config import BOOKS_DIR, DATA, PROJECT_ROOT
+from .config import BOOKS_DIR, DATA, get_secret
 
-MODEL = "claude-haiku-5-5"
-# $ per million tokens, standard rate for prompts up to 100K tokens; batches pay half.
-PRICE_IN, PRICE_OUT, BATCH_DISCOUNT = 0.10, 0.50, 0.5
+MODEL = "gemini-3.5-flash-lite"
+THINKING_LEVEL = "MINIMAL"  # prevents hidden thinking tokens inflating output spend
+# $ per million tokens (standard paid tier; Batch API is 50% off).
+PRICE_IN, PRICE_OUT, BATCH_DISCOUNT = 0.30, 2.50, 0.5
+# Historical pricing for usage.jsonl rows written before the Gemini swap (no "model" field).
+_MODEL_PRICES = {
+    "gemini-3.5-flash-lite": (0.30, 2.50),
+    "gemini-3.1-flash-lite": (0.25, 1.50),
+    "claude-haiku-5-5": (0.10, 0.50),
+}
 VERSIONS = {"figure": 1, "chapter": 1, "book": 1}  # bump to redo one kind of request
 ENRICH_DIR = DATA / "enrich"
 JOBS_FILE = ENRICH_DIR / "jobs.jsonl"
@@ -45,27 +53,23 @@ MAX_PART_WORDS = 20_000  # longer sections are carded in parts
 MAX_IMAGE_SIDE = 1568    # larger images are downscaled before upload
 FIGURE_KINDS = ("figure", "inline")
 
+_TERMINAL_STATES = {
+    "JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED",
+    "JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED",
+}
+
 
 # ---------------------------------------------------------------- client
 
 
 def client():
-    """Anthropic client. Key from ANTHROPIC_API_KEY, else from a .env file in the
-    project root (gitignored). The key is never printed or logged."""
-    import anthropic
+    """Paid Gemini client. Key from GEMINI_API_KEY, else from .env (gitignored). Never printed."""
+    from google import genai
 
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        env = PROJECT_ROOT / ".env"
-        if env.exists():
-            raw = env.read_bytes()  # PowerShell's `>` writes UTF-16; Set-Content -Encoding utf8 adds a BOM
-            text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
-            for line in text.splitlines():
-                key, _, value = line.partition("=")
-                if key.strip() == "ANTHROPIC_API_KEY" and value.strip():
-                    os.environ["ANTHROPIC_API_KEY"] = value.strip().strip('"').strip("'")
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        raise RuntimeError("No API key: set ANTHROPIC_API_KEY or add it to .env in the project root")
-    return anthropic.Anthropic()
+    key = get_secret("GEMINI_API_KEY")
+    if not key:
+        raise RuntimeError("No GEMINI_API_KEY: set GEMINI_API_KEY or add it to .env in the project root")
+    return genai.Client(api_key=key)
 
 
 # ---------------------------------------------------------------- schemas
@@ -173,7 +177,7 @@ class Item:
     book: str
     key: str        # fig-012 | 007 | 007p2 | book
     custom_id: str  # hash: kind + book + key + version + content
-    params: dict
+    params: dict    # {task, schema, max_tokens, images}
     meta: dict
     est_in: int     # estimated input tokens
     est_out: int    # estimated output tokens
@@ -184,14 +188,7 @@ def _custom_id(*parts) -> str:
 
 
 def _params(task: str, schema: dict, max_tokens: int, images: list[dict] | None = None) -> dict:
-    content = (images or []) + [{"type": "text", "text": task}]
-    return {
-        "model": MODEL,
-        "max_tokens": max_tokens,  # includes Haiku's thinking tokens
-        "system": SYSTEM,
-        "output_config": {"effort": "low", "format": {"type": "json_schema", "schema": schema}},
-        "messages": [{"role": "user", "content": content}],
-    }
+    return {"task": task, "schema": schema, "max_tokens": max_tokens, "images": images or []}
 
 
 def _book_meta(book_id: str) -> dict:
@@ -207,8 +204,7 @@ def _words(text: str, n: int, tail: bool = False) -> str:
 
 
 def _image_block(path: Path) -> tuple[dict, int]:
-    """Image as a base64 PNG/JPEG block, downscaled if large; SVG and GIF are
-    rasterised (the API takes JPEG, PNG, GIF, WebP). Returns (block, est tokens)."""
+    """Image as base64 PNG/JPEG, downscaled if large; SVG and GIF are rasterised."""
     import pymupdf
 
     ext = path.suffix.lower().lstrip(".")
@@ -225,14 +221,12 @@ def _image_block(path: Path) -> tuple[dict, int]:
     scale = min(1.0, MAX_IMAGE_SIDE / max(pix.width, pix.height))
     if scale < 1.0:
         pix = pymupdf.Pixmap(pix, int(pix.width * scale), int(pix.height * scale), None)
-    # Photos stay JPEG (PNG would multiply their size); drawings and equations use PNG.
     if ext in ("jpg", "jpeg"):
         raw, media = pix.tobytes("jpeg", jpg_quality=85), "image/jpeg"
     else:
         raw, media = pix.tobytes("png"), "image/png"
-    block = {"type": "image", "source": {"type": "base64", "media_type": media,
-                                         "data": base64.standard_b64encode(raw).decode("ascii")}}
-    return block, min(1600, pix.width * pix.height // 750)  # rough image-token estimate
+    block = {"media_type": media, "data": base64.standard_b64encode(raw).decode("ascii")}
+    return block, min(1600, pix.width * pix.height // 750)
 
 
 def figure_items(book_id: str) -> list[Item]:
@@ -310,7 +304,6 @@ def chapter_items(book_id: str) -> list[Item]:
                 _params(task, CHAPTER_SCHEMA, 6000),
                 {"section": n, "part": i, "parts": len(parts), "chunks": [c["id"] for c in part],
                  "path": part[0]["path"][:2]},
-                # Portuguese and dense text tokenise heavier than ~1.35 tokens/word; stay conservative.
                 est_in=int(words * 1.6) + 600, est_out=1500,
             ))
     return items
@@ -331,7 +324,6 @@ def book_items(book_id: str) -> list[Item]:
     task = BOOK_TASK.format(title=b["title"], authors=", ".join(b["authors"]), cards="\n".join(compact))
     return [Item("book", book_id, "book",
                  _custom_id("book", book_id, VERSIONS["book"], hashlib.sha1(task.encode("utf-8")).hexdigest()),
-                 # 200-section books (Engines) need room for a long structure list.
                  _params(task, BOOK_SCHEMA, 16000), {}, est_in=len(task.split()) * 3 // 2 + 300, est_out=1500)]
 
 
@@ -350,8 +342,7 @@ def load_results(book_id: str, kind: str) -> dict[str, dict]:
     """key -> {"custom_id", "meta", "card"}; the latest result per key wins.
 
     Chapter cards are cleaned on read: chunk ids that are not in the section the
-    card was made from (Haiku occasionally invents one, ~0.2%) are dropped, so an
-    agent is never handed a citation that does not exist. The file keeps the raw output.
+    card was made from are dropped, so an agent is never handed a citation that does not exist.
     """
     f = _results_file(book_id, kind)
     out = {}
@@ -382,8 +373,52 @@ def pending(kind: str, books: list[str]) -> list[Item]:
 
 def estimate(items: list[Item]) -> dict:
     tin, tout = sum(i.est_in for i in items), sum(i.est_out for i in items)
-    cost = (tin * PRICE_IN + tout * PRICE_OUT) / 1e6 * BATCH_DISCOUNT
-    return {"requests": len(items), "input_tokens": tin, "output_tokens": tout, "usd_batch": round(cost, 3)}
+    cost = _cost(tin, tout, "batch")
+    return {"model": MODEL, "requests": len(items), "input_tokens": tin, "output_tokens": tout,
+            "usd_batch": round(cost, 3)}
+
+
+# ---------------------------------------------------------------- Gemini request helpers
+
+
+def _call_direct(api, params: dict, system: str = SYSTEM):
+    from google.genai import types
+
+    parts = [
+        types.Part.from_bytes(data=base64.standard_b64decode(img["data"]), mime_type=img["media_type"])
+        for img in params.get("images", [])
+    ]
+    parts.append(types.Part.from_text(text=params["task"]))
+    return api.models.generate_content(
+        model=MODEL,
+        contents=parts,
+        config=types.GenerateContentConfig(
+            system_instruction=system,
+            response_mime_type="application/json",
+            response_json_schema=params["schema"],
+            max_output_tokens=params["max_tokens"],
+            thinking_config=types.ThinkingConfig(thinking_level=THINKING_LEVEL),
+        ),
+    )
+
+
+def _batch_jsonl_line(it: Item) -> str:
+    parts = [
+        {"inlineData": {"mimeType": img["media_type"], "data": img["data"]}}
+        for img in it.params.get("images", [])
+    ]
+    parts.append({"text": it.params["task"]})
+    req = {
+        "systemInstruction": {"parts": [{"text": SYSTEM}]},
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseJsonSchema": it.params["schema"],
+            "maxOutputTokens": it.params["max_tokens"],
+            "thinkingConfig": {"thinkingLevel": THINKING_LEVEL},
+        },
+    }
+    return json.dumps({"key": it.custom_id, "request": req}, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------- batches
@@ -401,51 +436,67 @@ def _save_jobs(jobs: list[dict]) -> None:
 
 
 def submit(items: list[Item], max_mb: int = 150) -> list[str]:
-    """Send items as one or more batches (each under the 256 MB request limit)."""
-    from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
-    from anthropic.types.messages.batch_create_params import Request
+    """Send items as one or more Gemini Batch API jobs (50% off standard pricing)."""
+    from google.genai import types
 
     api = client()
     jobs = load_jobs()
-    ids, group, size = [], [], 0
-    groups = []
+    ids, groups, group, size = [], [], [], 0
     for it in items:
-        n = len(json.dumps(it.params))
+        line = _batch_jsonl_line(it)
+        n = len(line.encode("utf-8")) + 1
         if group and size + n > max_mb * 1_000_000:
             groups.append(group)
             group, size = [], 0
-        group.append(it)
+        group.append((it, line))
         size += n
     if group:
         groups.append(group)
+
     for g in groups:
-        batch = api.messages.batches.create(requests=[
-            Request(custom_id=it.custom_id, params=MessageCreateParamsNonStreaming(**it.params)) for it in g
-        ])
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", encoding="utf-8", delete=False) as tf:
+            for _, line in g:
+                tf.write(line + "\n")
+            tmp_path = Path(tf.name)
+        try:
+            uploaded = api.files.upload(
+                file=str(tmp_path),
+                config=types.UploadFileConfig(mime_type="jsonl", display_name=f"books-enrich-{int(time.time())}"),
+            )
+            batch = api.batches.create(
+                model=MODEL,
+                src=uploaded.name,
+                config=types.CreateBatchJobConfig(display_name=f"books-enrich-{len(g)}"),
+            )
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        its = [it for it, _ in g]
         jobs.append({
-            "batch_id": batch.id, "status": "submitted", "submitted_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "custom_ids": [it.custom_id for it in g],
-            "items": {it.custom_id: {"kind": it.kind, "book": it.book, "key": it.key, "meta": it.meta} for it in g},
+            "batch_id": batch.name, "provider": "gemini", "model": MODEL, "status": "submitted",
+            "submitted_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "custom_ids": [it.custom_id for it in its],
+            "items": {it.custom_id: {"kind": it.kind, "book": it.book, "key": it.key, "meta": it.meta} for it in its},
         })
-        ids.append(batch.id)
+        ids.append(batch.name)
         _save_jobs(jobs)
     return ids
 
 
 def collect(wait: bool = False, poll_seconds: int = 30) -> list[dict]:
-    """Download results of finished batches into the books' enrich/ files."""
+    """Download results of finished Gemini batch jobs into the books' enrich/ files."""
     api = client()
     reports = []
     while True:
         jobs = load_jobs()
         open_jobs = [j for j in jobs if j["status"] != "collected"]
         for job in open_jobs:
-            batch = api.messages.batches.retrieve(job["batch_id"])
-            if batch.processing_status != "ended":
-                reports.append({"batch": job["batch_id"], "status": batch.processing_status,
-                                "counts": batch.request_counts.model_dump()})
+            batch = api.batches.get(name=job["batch_id"])
+            state = batch.state.value if hasattr(batch.state, "value") else str(batch.state)
+            if state not in _TERMINAL_STATES:
+                reports.append({"batch": job["batch_id"], "status": state})
                 continue
-            reports.append(_store(api, job))
+            reports.append(_store(api, job, batch, state))
             job["status"] = "collected"
             _save_jobs(jobs)
         if not wait or all(j["status"] == "collected" for j in load_jobs()):
@@ -454,44 +505,65 @@ def collect(wait: bool = False, poll_seconds: int = 30) -> list[dict]:
         time.sleep(poll_seconds)
 
 
-def _cost(tin: int, tout: int, mode: str) -> float:
-    return (tin * PRICE_IN + tout * PRICE_OUT) / 1e6 * (BATCH_DISCOUNT if mode == "batch" else 1.0)
+def _cost(tin: int, tout: int, mode: str, model: str = MODEL) -> float:
+    pin, pout = _MODEL_PRICES.get(model, (PRICE_IN, PRICE_OUT))
+    return (tin * pin + tout * pout) / 1e6 * (BATCH_DISCOUNT if mode == "batch" else 1.0)
 
 
-def _save(info: dict, custom_id: str, msg, mode: str, source: str, usage_log) -> tuple[str | None, int, int]:
-    """Log usage and store one result. Returns (error or None, input tokens, output tokens)."""
-    u = msg.usage
-    tin = u.input_tokens + (u.cache_read_input_tokens or 0) + (u.cache_creation_input_tokens or 0)
-    usage_log.write(json.dumps({"source": source, "mode": mode, "kind": info["kind"], "book": info["book"],
-                                "key": info["key"], "input": tin, "output": u.output_tokens,
-                                "stop": msg.stop_reason}) + "\n")
+def _save_payload(info: dict, custom_id: str, text: str, tin: int, tout: int, thoughts: int,
+                  stop: str, mode: str, source: str, usage_log) -> tuple[str | None, int, int]:
+    """Log usage and store one result. Returns (error or None, input tokens, billed output tokens)."""
+    billed_out = tout + thoughts
+    usage_log.write(json.dumps({"source": source, "mode": mode, "model": MODEL, "kind": info["kind"],
+                                "book": info["book"], "key": info["key"], "input": tin, "output": billed_out,
+                                "thoughts": thoughts, "stop": stop}) + "\n")
     label = f"{info['book']}:{info['key']}"
-    if msg.stop_reason != "end_turn":
-        return f"{label} stop={msg.stop_reason}", tin, u.output_tokens
-    text = next((b.text for b in msg.content if b.type == "text"), "")
+    if stop not in ("STOP", "FinishReason.STOP", "end_turn"):
+        return f"{label} stop={stop}", tin, billed_out
     try:
         card = json.loads(text)
     except json.JSONDecodeError:
-        return f"{label} bad json", tin, u.output_tokens
+        return f"{label} bad json", tin, billed_out
     out = _results_file(info["book"], info["kind"])
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("a", encoding="utf-8") as f:
         f.write(json.dumps({"key": info["key"], "custom_id": custom_id, "meta": info["meta"], "card": card},
                            ensure_ascii=False) + "\n")
-    return None, tin, u.output_tokens
+    return None, tin, billed_out
 
 
-def _store(api, job: dict) -> dict:
+def _store(api, job: dict, batch, state: str) -> dict:
     ENRICH_DIR.mkdir(parents=True, exist_ok=True)
     ok, failed, tin, tout = 0, [], 0, 0
+    if not batch.dest or not batch.dest.file_name:
+        return {"batch": job["batch_id"], "status": state, "succeeded": 0,
+                "failed": [f"no output file (state={state})"], "input_tokens": 0, "output_tokens": 0, "usd": 0.0}
+    raw = api.files.download(file=batch.dest.file_name)
+    lines = raw.decode("utf-8").splitlines() if isinstance(raw, (bytes, bytearray)) else str(raw).splitlines()
     with USAGE_FILE.open("a", encoding="utf-8") as usage_log:
-        for res in api.messages.batches.results(job["batch_id"]):
-            info = job["items"][res.custom_id]
-            if res.result.type != "succeeded":
-                failed.append(f"{info['book']}:{info['key']} {res.result.type}")
+        for line in lines:
+            if not line.strip():
                 continue
-            err, i, o = _save(info, res.custom_id, res.result.message, "batch", job["batch_id"], usage_log)
-            tin, tout = tin + i, tout + o
+            row = json.loads(line)
+            cid = row.get("key")
+            info = job["items"].get(cid)
+            if not info:
+                continue
+            if "error" in row:
+                failed.append(f"{info['book']}:{info['key']} {row['error']}")
+                continue
+            resp = row.get("response", {})
+            cands = resp.get("candidates") or []
+            cand = cands[0] if cands else {}
+            stop = cand.get("finishReason", "UNKNOWN")
+            parts = (cand.get("content") or {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in parts)
+            um = resp.get("usageMetadata") or {}
+            i = um.get("promptTokenCount") or 0
+            o = um.get("candidatesTokenCount") or 0
+            th = um.get("thoughtsTokenCount") or 0
+            err, i_b, o_b = _save_payload(info, cid, text, i, o, th, stop, "batch", job["batch_id"], usage_log)
+            tin, tout = tin + i_b, tout + o_b
             if err:
                 failed.append(err)
             else:
@@ -501,26 +573,30 @@ def _store(api, job: dict) -> dict:
 
 
 def run_now(items: list[Item], workers: int = 8, progress=None) -> dict:
-    """Direct (non-batch) calls, `workers` at a time: minutes instead of up to an
-    hour, at full price. Results and usage are stored exactly like batch results."""
+    """Direct (non-batch) Gemini calls, `workers` at a time, at full price."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     api = client()
     ENRICH_DIR.mkdir(parents=True, exist_ok=True)
     ok, failed, tin, tout = 0, [], 0, 0
     with ThreadPoolExecutor(workers) as pool, USAGE_FILE.open("a", encoding="utf-8") as usage_log:
-        futures = {pool.submit(api.messages.create, **it.params): it for it in items}
+        futures = {pool.submit(_call_direct, api, it.params): it for it in items}
         for done, fut in enumerate(as_completed(futures), 1):
             it = futures[fut]
             info = {"kind": it.kind, "book": it.book, "key": it.key, "meta": it.meta}
             try:
-                msg = fut.result()
-            except Exception as exc:  # the SDK already retried 429/5xx
+                resp = fut.result()
+            except Exception as exc:
                 failed.append(f"{it.book}:{it.key} {type(exc).__name__}: {str(exc)[:120]}")
                 continue
-            err, i, o = _save(info, it.custom_id, msg, "now", "direct", usage_log)
+            u = resp.usage_metadata
+            i = (u.prompt_token_count or 0) if u else 0
+            o = (u.candidates_token_count or 0) if u else 0
+            th = (u.thoughts_token_count or 0) if u else 0
+            stop = str(resp.candidates[0].finish_reason) if resp.candidates else "UNKNOWN"
+            err, i_b, o_b = _save_payload(info, it.custom_id, resp.text or "", i, o, th, stop, "now", "direct", usage_log)
             usage_log.flush()
-            tin, tout = tin + i, tout + o
+            tin, tout = tin + i_b, tout + o_b
             if err:
                 failed.append(err)
             else:
@@ -535,17 +611,20 @@ def cancel_open_batches() -> list[str]:
     api = client()
     ids = [j["batch_id"] for j in load_jobs() if j["status"] != "collected"]
     for batch_id in ids:
-        api.messages.batches.cancel(batch_id)
+        api.batches.cancel(name=batch_id)
     return ids
 
 
 def spent() -> dict:
-    """Total tokens and cost of everything collected so far (batch rows at half price)."""
+    """Total tokens and cost of everything collected so far (historical Haiku + Gemini)."""
     tin = tout = n = 0
     usd = 0.0
     if USAGE_FILE.exists():
         for line in USAGE_FILE.read_text(encoding="utf-8").splitlines():
+            if not line:
+                continue
             r = json.loads(line)
             tin, tout, n = tin + r["input"], tout + r["output"], n + 1
-            usd += _cost(r["input"], r["output"], r.get("mode", "batch"))
+            model = r.get("model", "claude-haiku-5-5")  # pre-Gemini rows have no model key
+            usd += _cost(r["input"], r["output"], r.get("mode", "batch"), model=model)
     return {"requests": n, "input_tokens": tin, "output_tokens": tout, "usd": round(usd, 4)}

@@ -20,18 +20,26 @@ for stream in (sys.stdout, sys.stderr):
 @app.command()
 def build(
     books: list[str] = typer.Argument(None, help="Book ids (default: the whole library)"),
-    yes: bool = typer.Option(False, "--yes", help="Also run the paid Haiku steps (figures, chapter and book cards)"),
-    no_embed: bool = typer.Option(False, "--no-embed", help="Keyword search only: skip the bge-m3 model"),
+    yes: bool = typer.Option(False, "--yes", help="Also run the paid Gemini steps (figures, chapter and book cards)"),
+    no_embed: bool = typer.Option(False, "--no-embed", help="Keyword search only: skip embedding"),
+    publish_cloud: bool = typer.Option(False, "--publish", help="Sync updated library to Google Cloud Storage at the end"),
 ):
     """The whole pipeline in one go. Re-runs only redo what changed.
 
-    Free:            catalog -> extract -> chunk -> index (keyword + meaning search)
-    With --yes:      + figure descriptions, chapter and book cards (Claude Haiku), concept map
+    Default:         catalog -> extract -> chunk -> index (embeds new passages with Gemini: cents)
+    With --yes:      + figure descriptions, chapter and book cards (Gemini), concept map
+    With --no-embed: keyword search only, no API key, nothing leaves this machine
     Add a new book:  books build NEW_ID --yes"""
+    from . import embed as emb
     from . import enrich as en
     from . import index as ix
     from . import library as lib
     from . import server
+
+    if (yes or not no_embed) and not emb.ready():
+        typer.secho("No GEMINI_API_KEY found. Put it in .env (copy .env.example), or run "
+                    "`books build --no-embed` for keyword search without a key.", fg="red", err=True)
+        raise typer.Exit(1)
 
     def step(title):
         typer.secho(f"\n== {title}", bold=True)
@@ -68,7 +76,7 @@ def build(
         typer.echo(f"\n    {r['succeeded']} stored, {len(r['failed'])} failed, ${r['usd']:.3f}")
         return 0.0
 
-    step("figure descriptions (Haiku)")
+    step("figure descriptions (Gemini)")
     pending_usd = paid("figure")
 
     step("chunk")
@@ -80,14 +88,14 @@ def build(
     try:
         stats = ix.build(embeddings=not no_embed, progress=lambda d, t, s: typer.echo(
             f"\r  embedded {d:,}/{t:,}  {d / s if s else 0:.1f}/s   ", nl=False))
-    except Exception as exc:  # usually the model isn't downloaded yet
+    except Exception as exc:  # usually the key or its quota
         typer.secho(f"\n  Meaning-search index failed: {type(exc).__name__}: {str(exc)[:200]}\n"
-                    "  Download the model with `uv run python scripts/download_model.py`, "
-                    "or run with --no-embed for keyword search only.", fg="red")
+                    "  Check GEMINI_API_KEY and its quota, then re-run (finished passages are cached), "
+                    "or use --no-embed for keyword search only.", fg="red")
         raise typer.Exit(1)
     typer.echo(f"\n  {stats}")
 
-    step("chapter and book cards (Haiku)")
+    step("chapter and book cards (Gemini)")
     pending_usd += paid("chapter")
     pending_usd += paid("book")
 
@@ -97,10 +105,17 @@ def build(
         step("concept map")
         typer.echo(f"  {cm.build()}")
 
+    if publish_cloud:
+        from . import publish as pub
+
+        step("publish to GCS")
+        r = pub.publish(progress=lambda d, t, k: typer.echo(f"\r  uploaded {d}/{t}  {k:<45}", nl=False))
+        typer.echo(f"\n  {r}")
+
     step("done")
     if pending_usd:
-        typer.echo(f"Search works now. The Haiku steps would cost ~${pending_usd:.2f}: re-run with --yes to add them.")
-    typer.echo("Next: `books skill` (teach Claude Code the commands), `books serve` (fast meaning search)"
+        typer.echo(f"Search works now. The summary steps would cost ~${pending_usd:.2f}: re-run with --yes to add them.")
+    typer.echo("Next: `books mcp --config` (connect Claude Desktop and other MCP apps), `books skill` (Claude Code)"
                + (", and restart the server you had running." if restart else "."))
 
 
@@ -197,8 +212,8 @@ def show_chunk(chunk_id: str, context: bool = typer.Option(False, "--context", h
 
 
 @app.command()
-def index(no_embed: bool = typer.Option(False, "--no-embed", help="Keyword index only (no model needed)")):
-    """Phase 3: build data/index.sqlite (keyword index + bge-m3 vectors)."""
+def index(no_embed: bool = typer.Option(False, "--no-embed", help="Keyword index only (no API key needed)")):
+    """Phase 3: build data/index.sqlite (keyword index + Gemini vectors)."""
     from . import index as ix
 
     def progress(done, total, secs):
@@ -268,8 +283,8 @@ def search(
 ):
     """Find passages that answer a question. Each result is a citable passage id.
 
-    Hybrid search uses the warm server (`books serve`) when it is running, and
-    falls back to keyword search (with a note) when it is not."""
+    Hybrid search needs GEMINI_API_KEY to embed the question, and falls back to
+    keyword search (with a note) without it."""
     from . import library as lib
 
     for m in (["keyword", "semantic", "hybrid"] if mode == "all" else [mode]):
@@ -315,11 +330,26 @@ def figure_cmd(ref: str = typer.Argument(..., help="BOOK:fig-NNN, e.g. thinking-
 
 
 @app.command()
+def mcp(config: bool = typer.Option(False, "--config", help="Print the config to paste into Claude Desktop or another MCP app")):
+    """Local MCP server, started by your MCP app (stdio: no network port, no login)."""
+    from . import index as ix
+    from . import mcp_server as ms
+
+    if config:
+        typer.echo(json.dumps(ms.client_config(), indent=2))
+        return
+    if not ix.INDEX_FILE.exists():
+        typer.echo(f"No library at {ix.INDEX_FILE}. Run `books build` first.", err=True)
+        raise typer.Exit(1)
+    ms.run_stdio()
+
+
+@app.command()
 def serve(
     status: bool = typer.Option(False, "--status", help="Only report whether the server is running"),
     stop: bool = typer.Option(False, "--stop", help="Stop a running server"),
 ):
-    """Keep bge-m3 loaded so meaning search takes ~0.1 s instead of ~50 s (local only)."""
+    """Optional local HTTP server for scripts: the same tools at 127.0.0.1:8765."""
     from . import server
 
     if status or stop:
@@ -328,7 +358,7 @@ def serve(
     server.run(log=typer.echo)
 
 
-enrich_app = typer.Typer(no_args_is_help=True, help="Phase 4: index figures, chapters and books with Claude Haiku (batch).")
+enrich_app = typer.Typer(no_args_is_help=True, help="Phase 4: index figures, chapters and books with Gemini Flash-Lite (batch).")
 app.add_typer(enrich_app, name="enrich")
 _KINDS = ["figure", "chapter", "book"]
 
@@ -363,7 +393,7 @@ def enrich_submit(
     yes: bool = typer.Option(False, "--yes", help="Actually send (without it: estimate only)"),
     now: bool = typer.Option(False, "--now", help="Direct calls, 8 at a time: minutes, full price (2x batch)"),
 ):
-    """Send pending requests: as a Message Batch (50% price), or directly with --now."""
+    """Send pending requests: as a batch (50% price), or directly with --now."""
     from . import enrich as en
 
     items = en.pending(kind, _enrich_books(book))
@@ -453,7 +483,7 @@ def _money(n, t, c):
 
 @eval_app.command("questions")
 def eval_questions(yes: bool = typer.Option(False, "--yes", help="Actually send (without it: estimate only)")):
-    """Build the test set: Haiku writes one question per sampled passage (only missing ones)."""
+    """Build the test set: Gemini writes one question per sampled passage (only missing ones)."""
     from . import evals as ev
 
     r = ev.build_questions(send=yes, progress=_money)
@@ -464,7 +494,7 @@ def eval_questions(yes: bool = typer.Option(False, "--yes", help="Actually send 
 
 @eval_app.command("judge")
 def eval_judge(yes: bool = typer.Option(False, "--yes", help="Actually send (without it: estimate only)")):
-    """Haiku grades every mode's top 5 (only pairs not judged before)."""
+    """Gemini grades every mode's top 5 (only pairs not judged before)."""
     from . import evals as ev
 
     qs = ev.eval_set()
@@ -474,11 +504,22 @@ def eval_judge(yes: bool = typer.Option(False, "--yes", help="Actually send (wit
 
 
 @eval_app.command("run")
-def eval_run():
-    """Score every search mode on the frozen set and write data/evals/report.json (no API calls)."""
+def eval_run(
+    remote: bool = typer.Option(False, "--remote", help="Run against your own hosted MCP server (OAuth login)"),
+    url: str | None = typer.Option(None, "--url", help="Remote MCP URL (default: BOOKS_MCP_URL)"),
+):
+    """Score every search mode on the frozen set (local -> report.json, --remote -> report-remote.json)."""
     from . import evals as ev
 
-    r = ev.report()
+    if remote:
+        r = ev.report_remote(
+            url=url,
+            progress=lambda d, t, m, ms: typer.echo(f"\r  {d}/{t}  {m:<8}  {ms:5.0f} ms   ", nl=False),
+        )
+        typer.echo(f"\nRemote: {r['remote_url']}")
+    else:
+        r = ev.report()
+
     typer.echo(f"{r['questions']} questions ({r['split']['dev']} dev / {r['split']['test']} test), "
                f"styles {r['styles']}")
     typer.echo(f"\n{'mode':<20} {'split':<5} {'hit@1':>6} {'hit@5':>6} {'hit@10':>6} {'MRR':>6} {'ans@5':>6}")
@@ -486,10 +527,35 @@ def eval_run():
         for split, s in splits.items():
             typer.echo(f"{name:<20} {split:<5} {s['hit@1']:>6.2f} {s['hit@5']:>6.2f} {s['hit@10']:>6.2f} "
                        f"{s['mrr']:>6.2f} {s.get('answered@5', 0):>6.2f}")
+    if remote:
+        typer.echo(f"\nlatency (ms): {r['latency_ms']}")
+        if "diff_vs_local_hybrid" in r:
+            typer.echo(f"diff vs local hybrid: {r['diff_vs_local_hybrid']}")
+        return
     if r["unjudged_pairs"]:
         typer.secho(f"\n{r['unjudged_pairs']} result pairs not judged yet: ans@5 undercounts. "
                     "Run `books eval judge --yes`.", fg="yellow")
     typer.echo(f"\nspent on evals: {r['spent']}")
+
+
+@app.command("publish")
+def publish_cmd(
+    bucket: str | None = typer.Option(None, "--bucket", help="GCS bucket name (default: BOOKS_GCS_BUCKET)"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be uploaded without touching GCS"),
+    no_prune: bool = typer.Option(False, "--no-prune", help="Do not delete removed figures from GCS"),
+):
+    """One-way sync of index.sqlite, cards, and figures to Google Cloud Storage."""
+    from . import publish as pub
+
+    r = pub.publish(
+        bucket_name=bucket,
+        dry_run=dry_run,
+        prune=not no_prune,
+        progress=lambda d, t, k: typer.echo(f"\r  uploaded {d}/{t}  {k:<50}", nl=False),
+    )
+    if r.get("uploaded"):
+        typer.echo("")
+    typer.echo(json.dumps(r, indent=2))
 
 
 @app.command("list")

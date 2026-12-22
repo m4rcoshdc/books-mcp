@@ -1,8 +1,7 @@
 """Phase 5: the library as an agent sees it.
 
-One set of read-only functions. The CLI, the warm server (`books serve`) and,
-later, an MCP server are thin layers over these, so every interface gives the
-same answers.
+One set of read-only functions. The CLI, the MCP server and the local HTTP
+server are thin layers over these, so every interface gives the same answers.
 
 The tools zoom in, like a researcher in a library:
 
@@ -14,7 +13,7 @@ The tools zoom in, like a researcher in a library:
   related(concept)   where an idea appears across books (concept map)
   figure(ref)        what a chart, table or diagram shows, as data
 
-Cards and figure descriptions were written by Claude Haiku (Phase 4): use them
+Cards and figure descriptions were written by a small LLM (Phase 4): use them
 to navigate. Quotes and claims must come from read(), which returns the book's
 own words. Every function returns plain dicts (JSON-ready).
 """
@@ -38,7 +37,7 @@ SERVER_PORT = 8765
 # Which library this process serves. Two copies on one machine share the port, so the CLI only
 # uses a server whose /health reports the same data folder (else: wrong books, silently).
 DATA_ID = str(DATA.resolve())
-CARD_NOTE = "Summaries, key points and figure descriptions are machine-written (Claude Haiku). " \
+CARD_NOTE = "Summaries, key points and figure descriptions are machine-written. " \
             "Navigate with them; quote only text returned by read()."
 
 
@@ -265,7 +264,7 @@ def chapter(ref: str, section: int | None = None) -> dict:
 
 
 def _model_ready() -> bool:
-    return emb._model is not None
+    return emb.ready()
 
 
 def server_up(timeout: float = 0.2) -> bool:
@@ -310,8 +309,8 @@ PER_BOOK = 0
 
 def search(query: str, k: int = 8, book: str | None = None, mode: str = "hybrid", notes: bool = False,
            per_book: int = PER_BOOK) -> dict:
-    """Passages that answer a question. Hybrid (keyword + meaning) when the model is
-    loaded here or in `books serve`; keyword-only otherwise, with a note saying so.
+    """Passages that answer a question. Hybrid (keyword + meaning) when GEMINI_API_KEY
+    is set; keyword-only otherwise, with a note saying so.
 
     per_book caps hits per book (whole-library searches only), so one book can't crowd
     out the others on a comparative question; the next-best passages from other books move up."""
@@ -331,8 +330,8 @@ def search(query: str, k: int = 8, book: str | None = None, mode: str = "hybrid"
                 note = ("Keyword search only: the server on port 8765 belongs to another copy of books-cli (another "
                         "library). Stop it from that copy, then run `books serve` here.")
             else:
-                note = ("Keyword search only: meaning search needs the warm server. Start it with `books serve` "
-                        "(about a minute to load). Rephrasing with the book's own words helps meanwhile.")
+                note = ("Keyword search only: meaning search needs GEMINI_API_KEY in .env or the environment. "
+                        "Rephrasing with the book's own words helps meanwhile.")
     cap = per_book if (per_book and not book_id) else 0
     hits = ix.search(query, mode, k * 4 if cap else k, book_id, ("body", "back") if notes else ("body",))
     if cap:
@@ -432,7 +431,7 @@ def figure(ref: str) -> dict:
         "ref": f"{book_id}:{fig}", "book_title": _catalog()[book_id]["title"], "chapter": " > ".join(s["path"]),
         "chapter_ref": f"{book_id}:{s['n']}", "in_passage": row["id"] if row else None,
         "caption": meta.get("caption"), "image": str(BOOKS_DIR / book_id / "figures" / meta["file"]),
-        "description": card, "note": "The description is machine-written (Claude Haiku) from the image." if card
+        "description": card, "note": "The description is machine-written from the image." if card
         else "Not described (decorative or not sent for description). Look at the image file.",
     }
 

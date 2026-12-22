@@ -41,7 +41,7 @@ def render() -> str:
     languages_rule = ""
     if foreign:
         names = "; ".join(f"*{_short(b['title'])}* ({LANGUAGES.get(b['language'], b['language'])})" for b in foreign[:8])
-        languages_rule = (f"- Some books are not in English: {names}. With the server on, English questions find "
+        languages_rule = (f"- Some books are not in English: {names}. English questions find "
                           "their passages. Quote the original and translate it if helpful.\n")
     first = books[0]
     example_id = next((c["id"] for c in load_chunks(first["id"]) if c["kind"] == "body"), f"{first['id']}:001:001")

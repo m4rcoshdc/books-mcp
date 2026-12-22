@@ -1,0 +1,13 @@
+.git
+.venv
+.env
+.claude
+__pycache__
+*.pyc
+books/
+data/
+docs/
+scripts/
+reading.json
+metadata_overrides.json
+*.log

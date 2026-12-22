@@ -4,7 +4,7 @@ Tables
   books       id, title, authors, language
   chunks      every chunk with its citation data and original text
   chunks_fts  FTS5 keyword index (BM25): text, chapter path, context, book title
-  chunk_vec   sqlite-vec table: one 1024-dim bge-m3 vector per chunk
+  chunk_vec   sqlite-vec table: one 768-dim Gemini vector per chunk
 
 Search modes
   keyword   BM25 over the words of the query (any word may match; rarer words weigh more)
@@ -117,8 +117,7 @@ def build(embeddings: bool = True, progress: Callable[[int, int, float], None] |
     items = []
     for rowid, c in enumerate(rows, 1):
         etext = embed_text(c, titles[c["book"]])
-        # text_hash includes the model's precision, which asks PyTorch: keyword-only builds skip it,
-        # so they never load PyTorch at all.
+        # Keyword-only builds have no vectors, so they need no hash (and no API key).
         h = emb.text_hash(etext) if embeddings else None
         items.append((h, etext))
         db.execute(
@@ -139,7 +138,7 @@ def build(embeddings: bool = True, progress: Callable[[int, int, float], None] |
                        (rowid, vecs[h], c["book"], c["kind"]))
     stats = {"books": len(titles), "chunks": len(rows), "embedded_now": embedded,
              "vectors": len(rows) if embeddings else 0,
-             "model": f"{emb.MODEL}@{emb.REVISION[:7]} {emb.precision() if embeddings else ''}".strip()}
+             "model": f"{emb.MODEL} {emb.precision()}" if embeddings else "keyword-only"}
     db.executemany("INSERT INTO meta VALUES (?,?)", [(k, str(v)) for k, v in stats.items()])
     db.commit()
     db.close()
@@ -201,7 +200,7 @@ def _keyword(db, q: str, book, kinds, limit) -> list[tuple[int, float, str]]:
 
 
 def _semantic(db, q: str, book, kinds, limit) -> list[tuple[int, float, str]]:
-    vec = emb.encode([q])[0]
+    vec = emb.encode([q], task_type="RETRIEVAL_QUERY")[0]
     sql = "SELECT rowid, distance FROM chunk_vec WHERE embedding MATCH ? AND k = ?"
     args: list = [vec.astype(np.float32).tobytes(), limit]
     if book:

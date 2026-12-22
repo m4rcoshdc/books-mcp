@@ -46,13 +46,14 @@ from . import enrich as en
 from . import index as ix
 from .catalog import load_catalog
 from .chunk import load_chunks
-from .config import DATA
+from .config import DATA, get_secret
 
 EVAL_DIR = DATA / "evals"
 QUESTIONS_FILE = EVAL_DIR / "questions.jsonl"
 JUDGE_FILE = EVAL_DIR / "judgments.jsonl"
 USAGE_FILE = EVAL_DIR / "usage.jsonl"
 REPORT_FILE = EVAL_DIR / "report.json"
+REMOTE_REPORT_FILE = EVAL_DIR / "report-remote.json"
 
 N_PER_BOOK = 6
 SEED = 6
@@ -150,29 +151,37 @@ def sample_passages() -> list[dict]:
 
 
 def _ask(requests: list[dict], kind: str, workers: int = 8, progress=None) -> dict[str, dict]:
-    """requests: {key, task, schema, max_tokens, book}. Direct Haiku calls, usage logged to data/evals/usage.jsonl."""
+    """requests: {key, task, schema, max_tokens}. Direct Gemini Flash-Lite calls, logged to data/evals/usage.jsonl."""
     api = en.client()
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
     out, cost = {}, 0.0
     with ThreadPoolExecutor(workers) as pool, USAGE_FILE.open("a", encoding="utf-8") as log:
-        futs = {pool.submit(api.messages.create, model=en.MODEL, max_tokens=r["max_tokens"], system=SYSTEM,
-                            output_config={"effort": "low", "format": {"type": "json_schema", "schema": r["schema"]}},
-                            messages=[{"role": "user", "content": r["task"]}]): r for r in requests}
+        futs = {
+            pool.submit(
+                en._call_direct, api,
+                {"task": r["task"], "schema": r["schema"], "max_tokens": r["max_tokens"], "images": []},
+                SYSTEM,
+            ): r
+            for r in requests
+        }
         for n, fut in enumerate(as_completed(futs), 1):
             r = futs[fut]
             try:
-                msg = fut.result()
-            except Exception as exc:  # the SDK already retried 429/5xx
+                resp = fut.result()
+            except Exception as exc:
                 out[r["key"]] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
                 continue
-            u = msg.usage
-            tin = u.input_tokens + (u.cache_read_input_tokens or 0) + (u.cache_creation_input_tokens or 0)
-            cost += en._cost(tin, u.output_tokens, "now")
-            log.write(json.dumps({"kind": kind, "key": r["key"], "input": tin, "output": u.output_tokens,
-                                  "stop": msg.stop_reason}) + "\n")
-            text = next((b.text for b in msg.content if b.type == "text"), "")
+            u = resp.usage_metadata
+            tin = (u.prompt_token_count or 0) if u else 0
+            tout = (u.candidates_token_count or 0) if u else 0
+            th = (u.thoughts_token_count or 0) if u else 0
+            billed_out = tout + th
+            stop = str(resp.candidates[0].finish_reason) if resp.candidates else "UNKNOWN"
+            cost += en._cost(tin, billed_out, "now")
+            log.write(json.dumps({"kind": kind, "model": en.MODEL, "key": r["key"], "input": tin,
+                                  "output": billed_out, "thoughts": th, "stop": stop}) + "\n")
             try:
-                out[r["key"]] = json.loads(text) if msg.stop_reason == "end_turn" else {"error": msg.stop_reason}
+                out[r["key"]] = json.loads(resp.text or "") if stop in ("STOP", "FinishReason.STOP") else {"error": stop}
             except json.JSONDecodeError:
                 out[r["key"]] = {"error": "bad json"}
             if progress:
@@ -244,7 +253,7 @@ def candidates(questions: list[dict]) -> tuple[dict, dict]:
     db = ix._connect(ix.INDEX_FILE)
     rows = {r["rowid"]: (r["id"], r["book"], r["section"], r["seq"])
             for r in db.execute("SELECT rowid, id, book, section, seq FROM chunks")}
-    vecs = emb.encode([q["question"] for q in questions], batch_size=16)
+    vecs = emb.encode([q["question"] for q in questions], batch_size=50, task_type="RETRIEVAL_QUERY")
     out = {}
     for q, v in zip(questions, vecs):
         kw = [r for r, _, _ in ix._keyword(db, q["question"], None, ["body"], ix.POOL)]
@@ -406,11 +415,112 @@ def load_report() -> dict:
     return json.loads(REPORT_FILE.read_text(encoding="utf-8")) if REPORT_FILE.exists() else {}
 
 
+_HIT_LINE_RE = re.compile(r"^\d+\.\s+([a-z0-9-]+:\d+:\d+)\s+\|", re.M)
+
+
+def report_remote(
+    url: str | None = None,
+    modes: tuple[str, ...] = ("keyword", "semantic", "hybrid"),
+    concurrency: int = 3,
+    save: bool = True,
+    progress=None,
+) -> dict:
+    """Run the frozen questions against your own hosted MCP server over OAuth + HTTPS."""
+    url = url or get_secret("BOOKS_MCP_URL")
+    if not url:
+        raise RuntimeError("No remote server: set BOOKS_MCP_URL in .env or pass --url.")
+    import asyncio
+    import datetime
+    import time
+    from fastmcp import Client
+    from fastmcp.client.auth import OAuth
+    from .oauth_store import LocalFileStore
+
+    qs = eval_set()
+    J = load_judgments()
+
+    async def _run():
+        sem = asyncio.Semaphore(concurrency)
+        latencies: dict[str, list[float]] = {m: [] for m in modes}
+        ranked_by_mode: dict[str, dict[str, list[str]]] = {m: {} for m in modes}
+        total = len(qs) * len(modes)
+        done = 0
+        token_store = LocalFileStore(DATA / "cache" / "oauth_eval")
+        oauth = OAuth(mcp_url=url, token_storage=token_store)
+
+        async with Client(url, auth=oauth) as client:
+            async def one(mode: str, q: dict):
+                nonlocal done
+                async with sem:
+                    t0 = time.perf_counter()
+                    res = await client.call_tool("search", {"query": q["question"], "mode": mode, "k": K})
+                    ms = (time.perf_counter() - t0) * 1000
+                    text = res.content[0].text if res.content else ""
+                    ids = _HIT_LINE_RE.findall(text)[:K]
+                    latencies[mode].append(ms)
+                    ranked_by_mode[mode][q["id"]] = ids
+                    done += 1
+                    if progress:
+                        progress(done, total, mode, ms)
+
+            # Warm up with 1 call first so OAuth handshake completes cleanly before concurrency
+            await one(modes[0], qs[0])
+            tasks = [one(m, q) for m in modes for q in qs if not (m == modes[0] and q["id"] == qs[0]["id"])]
+            await asyncio.gather(*tasks)
+
+        return ranked_by_mode, latencies
+
+    ranked_by_mode, latencies = asyncio.run(_run())
+    out = {
+        "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "remote_url": url,
+        "questions": len(qs),
+        "split": {s: sum(q["split"] == s for q in qs) for s in ("dev", "test")},
+        "styles": {s: sum(q["style"] == s for q in qs) for s in sorted({q["style"] for q in qs})},
+        "latency_ms": {},
+        "modes": {},
+        "by_style": {},
+    }
+    for mode in modes:
+        lats = sorted(latencies[mode])
+        out["latency_ms"][mode] = {
+            "first": round(latencies[mode][0], 1) if latencies[mode] else 0.0,
+            "p50": round(lats[len(lats) // 2], 1) if lats else 0.0,
+            "p95": round(lats[int(len(lats) * 0.95)], 1) if lats else 0.0,
+            "mean": round(sum(lats) / len(lats), 1) if lats else 0.0,
+        }
+        ranked = ranked_by_mode[mode]
+        out["modes"][mode] = {
+            split: summarise([score(q, ranked[q["id"]], J.get(q["id"], {})) for q in qs
+                              if split == "all" or q["split"] == split])
+            for split in ("dev", "test", "all")
+        }
+        out["by_style"][mode] = {
+            st: summarise([score(q, ranked[q["id"]]) for q in qs if q["style"] == st])
+            for st in out["styles"]
+        }
+
+    # Compare against local baseline if available
+    local = load_report()
+    if local and "hybrid" in out["modes"] and "hybrid" in local.get("modes", {}):
+        lh = local["modes"]["hybrid"]["all"]
+        rh = out["modes"]["hybrid"]["all"]
+        out["diff_vs_local_hybrid"] = {
+            k: round(rh[k] - lh[k], 4) for k in ("hit@1", "hit@5", "hit@10", "mrr", "near@5", "answered@5")
+            if k in rh and k in lh
+        }
+
+    if save:
+        REMOTE_REPORT_FILE.write_text(json.dumps(out, indent=1), encoding="utf-8")
+    return out
+
+
 def spent() -> dict:
     if not USAGE_FILE.exists():
         return {"usd": 0.0}
     rows = [json.loads(l) for l in USAGE_FILE.read_text(encoding="utf-8").splitlines() if l]
     by = defaultdict(float)
     for r in rows:
-        by[r["kind"]] += en._cost(r["input"], r["output"], "now")
+        model = r.get("model", "claude-haiku-5-5")
+        by[r["kind"]] += en._cost(r["input"], r["output"], "now", model=model)
     return {"usd": round(sum(by.values()), 3), **{k: round(v, 3) for k, v in by.items()}}

@@ -714,7 +714,7 @@ function renderView(b) {
         const o = BY_ID[r.id];
         return `<button data-go="${esc(o.id)}" title="Shared: ${esc(r.concepts.join(", "))}">${o.cover ? `<img src="${esc(o.cover.src)}" alt="">` : ""}<span class="rt">${esc(splitTitle(o.title)[0])}</span></button>`;
       }).join("")}</div>` : ""}
-      <div class="mono note" style="--d:7">Summaries written by Claude Haiku from the book's text · <button class="btn" data-copy="uv run books book ${esc(b.id)}">copy CLI command</button></div>
+      <div class="mono note" style="--d:7">Summaries machine-written from the book's text · <button class="btn" data-copy="uv run books book ${esc(b.id)}">copy CLI command</button></div>
     </div>
   </section>`;
   $("#back", view).onclick = () => { location.hash = ""; };

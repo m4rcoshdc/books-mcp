@@ -40,13 +40,8 @@ For "what does the author conclude", a chapter's "Conclusions" section (see `boo
 {languages_rule}- Book arguments accept any unambiguous part of the id, title or author (`-b {example_book_ref}`). If a name is ambiguous, the error lists the matches.
 - For comparative or cross-book questions ("how do different authors see X?"), add `--per-book 2` so one book can't fill all the results. Leave it off for specific lookups: measured, it pushes the right passage out.
 
-## Meaning search needs the server
+## If meaning search is off
 
-If search output starts with `NOTE: Keyword search only`, the warm server isn't
-running. Keyword search still works, but it misses paraphrases and cross-language matches.
-
-- Check: `books serve --status`
-- Start it in the background (takes about a minute, then every search takes ~0.1 s): `books serve`
-- Stop it when done (it holds ~1.2 GB of GPU memory): `books serve --stop`
-
-Start it when a task will involve more than a couple of searches, or any cross-language or "ideas like X" question.
+If search output starts with `NOTE: Keyword search only`, there's no `GEMINI_API_KEY` in the
+project's `.env`. Keyword search still works, but it misses paraphrases and cross-language matches:
+rephrase with words the book would use, and tell the user why.

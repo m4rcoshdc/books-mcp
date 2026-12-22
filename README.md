@@ -1,216 +1,242 @@
 # Books CLI
 
-Turn your Calibre library into a knowledge base that AI agents can **search, read
-and cite**, down to the exact passage.
+**Read your books with an AI that has actually read them.**
 
-Ask Claude Code *"What does Munger say about Coca-Cola in his talks?"* and it finds
-the right talk, reads it, and answers with citations like
-`Munger, Poor Charlie's Almanack, “Practical Thought About Practical Thought?” [poor-charlies-almanack:019:004]`.
-Every id points to a real passage you can open with `books read`.
+Point this at your Calibre library and connect it to Claude (or any app that supports MCP). Then talk about your
+books: ask what an author really argued, put two of them in the same room, or chase one idea across your whole shelf.
+The answers come from *your* copies, with a citation for every claim, down to the exact passage.
 
-It's a retrieval-augmented generation (RAG) system you run on your own machine:
+> *"What does Munger say about Coca-Cola in his talks?"*
+>
+> *"How would Donella Meadows explain what Carlota Perez says about bubbles?"*
+>
+> *"I just finished chapter 4. Argue against it, using the other books I own."*
 
-- **Search by keyword and by meaning**, across languages: an English question finds a Portuguese passage.
-- **Citable passages.** Every book is split into ~400-word passages with stable ids. Page numbers are included for PDFs.
-- **Charts and tables as data** (optional). A vision model writes down the values a chart shows, so search can find them.
-- **Chapter and book summaries and a concept map** (optional). They help an agent decide where to look before it reads.
-- **A Claude Code skill included.** It teaches the agent how to research your library: zoom from shelf to book to
-  chapter to passage, quote only the real text, and cite every claim. See [Use it from Claude Code](#use-it-from-claude-code).
-- **A measured search.** A built-in eval tells you how often the right passage comes up, so changes are compared, not guessed.
-- **Local first.** Book text, the index and the embedding model stay on your machine. Only the optional summary steps send text to the Anthropic API.
+Each citation looks like this, and opens the real text behind it:
 
-It was built step by step as a learning project. [`docs/workflow.html`](docs/workflow.html) is the build log, with
-each stage, the decisions behind it and what broke. Download and open it in a browser.
+```
+Munger, Poor Charlie's Almanack, "Practical Thought About Practical Thought?" [poor-charlies-almanack:019:004]
+```
 
-## What you need
+## Why I built it
 
-| | |
-|---|---|
-| **Python 3.12+ and [uv](https://docs.astral.sh/uv/)** | uv installs everything else |
-| **A Calibre library** | The folder with `metadata.db` and your book files. EPUB, PDF, MOBI and AZW3 are supported. **Files must be DRM-free.** |
-| **Calibre itself** | Only for MOBI/AZW3: its `ebook-convert` turns them into EPUB |
-| **~6 GB of disk** | PyTorch (~3 GB) and the bge-m3 embedding model (~2.3 GB) |
-| **An NVIDIA GPU** (optional) | Embedding ~10,000 passages takes ~8 minutes on a 4 GB laptop GPU, or ~2–3 hours on a CPU. It's a one-time cost; later runs only embed new passages |
-| **An Anthropic API key** (optional) | Only for the summary steps (`--yes`) and for building your own eval set |
+I wanted an AI to read my books *with* me, and to discuss them in detail. A general chatbot knows famous books second-hand:
+it can give you the gist, but it can't show you the page, and sometimes it makes up the quote. If something like this
+had existed, I'd have used it instead of building it.
 
-> Developed and tested on Windows 11. macOS and Linux should work, but haven't been tested yet:
-> please open an issue if something breaks.
+So this gives the agent what a good reading partner needs:
 
-## Quick start
+- **The real text.** Quotes come from the passage itself, never from a summary or the model's memory.
+- **A way to find things.** Search works by keyword *and* by meaning, and across languages: ask in English, find the
+  passage in a Portuguese book.
+- **A map.** Chapter summaries and a concept map show where an idea appears in other books, including ones you
+  wouldn't have thought to open.
+- **Eyes for charts.** Figures and tables are written out as data, so they can be searched and discussed too.
+- **Honesty.** The agent is told to cite every claim, and to say so when your library doesn't cover something.
+
+It runs on your computer, with your books and your own API key. There's no service to sign up for.
+
+## Get started
+
+You need [uv](https://docs.astral.sh/uv/) (it installs Python and everything else), [Calibre](https://calibre-ebook.com)
+with a library of **DRM-free** books, and a [Gemini API key](https://aistudio.google.com/apikey) for search by meaning.
+
+**1. Download it**
 
 ```bash
-# 1. Get the code
-git clone https://github.com/<you>/books-cli.git      # or fork first, then clone your fork
+git clone https://github.com/m4rcoshdc/books-cli.git
 cd books-cli
 uv sync
-
-# 2. Point it at your Calibre library (read-only: nothing is ever written there)
-#    Either copy the library folder to ./books/, or set the path:
-export BOOKS_LIBRARY="/path/to/Calibre Library"        # PowerShell: $env:BOOKS_LIBRARY = "C:\...\Calibre Library"
-
-# 3. metadata_overrides.json holds the author's fixes for their own books: replace its contents with {}
-#    (fixes for ids not in your library are ignored with a warning anyway)
-
-# 4. Download the embedding model (~2.3 GB, once)
-uv run python scripts/download_model.py
-
-# 5. Build: free, no API key needed. Gives keyword and meaning search.
-uv run books build
-
-# 6. Try it
-uv run books library
-uv run books search "how do feedback loops cause oscillation"
-uv run books read <a passage id from the results>
 ```
 
-### Add the summaries (optional, paid)
+**2. Add your Calibre library.** Copy the whole library folder (the one with `metadata.db` in it) into this folder and
+name it `books`. Or leave it where it is and set `BOOKS_LIBRARY` to its path in `.env` (next step). Your library is only ever read, never changed.
 
-Put your key in a file named `.env` in the project folder (it's gitignored and never printed), with one line:
-`ANTHROPIC_API_KEY=sk-ant-...`. Or set it as an environment variable. Then:
+**3. Add your key.** Copy `.env.example` to `.env` and paste your Gemini key into it. Git ignores that file.
+
+**4. Build**
 
 ```bash
-uv run books build --yes
+uv run books build          # read, split and index your books
+uv run books build --yes    # also write the summaries, figure data and concept map (recommended)
 ```
 
-This runs Claude Haiku over your books. It describes figures, writes a summary card per chapter and per book, and
-then builds a concept map that links ideas across books. Without `--yes`, `books build` prints what this would cost
-for your library. **For reference:** 24 books (~3 million words, 857 figures) cost **$1.96**. Re-runs only pay for
-what changed.
+Without `--yes`, it prints what the summaries would cost before you decide. See [what it costs](#what-it-costs).
 
-### Use it from Claude Code
+**5. Connect your AI**
 
-The repo ships a **Claude Code skill**: instructions that Claude
-loads by itself whenever you ask about your books. You can read it before installing:
-**[`src/bookshelf/skill_template.md`](src/bookshelf/skill_template.md)**. It covers:
+*Claude Desktop:* run `uv run books mcp --config`, then paste the result into **Settings → Developer → Edit Config** and
+restart the app. If the file already lists other servers, add only the `"books"` part to them.
 
-- **The workflow:** shelf → search → chapter card → exact passage, and when to use each command.
-- **The rules:** quote only text returned by `books read`, cite every claim with its passage id, treat machine-written
-  summaries as navigation (never as the author's words), and say so when the library doesn't cover something.
-- **When to start the server** for meaning and cross-language search.
-
-It's a template because the finished skill holds things that are yours: this folder's path, your book list (so Claude
-knows when to use it) and your non-English books. One command fills them in:
+*Claude Code:*
 
 ```bash
-uv run books skill            # writes .claude/skills/books/SKILL.md for your library
-uv run books skill --global   # ...and installs it for every Claude Code session
-uv run books serve            # keep the model loaded: meaning search in ~0.1 s
+claude mcp add --scope user books -- uv run --project "/full/path/to/books-cli" books mcp
 ```
 
-Then just ask Claude Code about your books, or type `/books`. Re-run `books skill` after adding books, so its book list
-stays current. Without `books serve`, search falls back to keyword-only and says so. Starting the server takes about a minute, because loading PyTorch and the
-model is the slow part.
+*Any other MCP app:* use the command and arguments that `books mcp --config` prints.
 
-### Browse it as a bookshelf
+Now ask it something about your books.
 
-```bash
-uv run books site --open           # writes data/site/index.html and opens it
-uv run books site --serve --open   # same, served on 127.0.0.1:8790 so reading status is saved
-```
+> **No API key?** `uv run books build --no-embed` gives you keyword search, for free, with nothing leaving your computer
+> at build time. You lose search by meaning, summaries and the concept map.
 
-A static page in the spirit of [Stripe Press](https://stripe.press): your books as 3D volumes on a shelf, with spine
-colours picked from each cover and thickness from the word count. Hover (or use ← →) to pull a book out; rest the mouse near either edge and the shelf glides that way. Click to open
-it: the cover swings open onto a one-page overview with the thesis, what the book is good for, its main topics and
-the books it shares ideas with. Everything is inlined, so it works straight from disk.
-Mark each book unread, reading or read: a ribbon bookmark sticks out of the book you're reading, and read books
-turn brass. With `--serve` your choices are saved to `reading.json` (gitignored); opened from disk, they stay in that
-browser only. The page lives under `data/` (gitignored), like the rest of your library's derived data. Re-run after
-`books build`.
-Don't like a cover? Give the book a `"cover_url"` in `metadata_overrides.json`, run `books catalog`, then `books site`.
+> Built and tested on Windows 11. macOS and Linux should work but haven't been tested: please open an issue if something breaks.
 
-### Add a book later
+## What the agent can do
 
-Add it in Calibre (and copy the library again if you use `./books/`), then:
+It works the way you would in a library: look at the shelf, find the right book, open the chapter, read the passage.
 
-```bash
-uv run books build NEW_BOOK_ID --yes   # `uv run books catalog` then `uv run books list` shows the new id
-```
-
-## Commands
-
-| Command | What it does |
+| Tool | What it does |
 |---|---|
-| `books build [ID...] [--yes] [--no-embed]` | The whole pipeline. Re-runs skip anything unchanged |
-| `books library [--full]` | The shelf: each book's thesis (and what it's a good source for) |
-| `books book BOOK` | Book summary and chapter list. `BOOK` can be any unambiguous part of the id, title or author |
-| `books chapter BOOK:N` | Chapter card: summary, key points with passage ids, concepts, figures |
-| `books search "question" [-b BOOK] [-k N] [--per-book N]` | Hybrid search. `--per-book 2` for comparative questions |
-| `books read PASSAGE_ID [-C N]` | The exact text, nearby passages, and a ready-made citation |
-| `books related "concept"` | Where an idea appears across books |
-| `books figure BOOK:fig-NNN` | What a chart, table or diagram shows, as data |
-| `books serve [--status\|--stop]` | Local server that keeps the model warm (127.0.0.1 only) |
-| `books skill [--global] [--print]` | Write the Claude Code skill for this library (`--print` to preview it) |
-| `books site [--open] [--serve]` | Build the bookshelf web page into `data/site/` (`--serve` saves reading status) |
-| `books eval questions\|judge\|run` | Measure search quality (see below) |
+| `books` | The shelf: every book with its thesis |
+| `book` | One book: summary, main argument, chapter list |
+| `chapter` | One chapter: key points linked to passages, concepts, figures |
+| `search` | Passages that answer a question, by keyword and meaning |
+| `read` | The exact text, with a ready-made citation |
+| `related` | Where an idea appears across your books |
+| `figure` | What a chart, table or diagram shows, as data (or the image itself) |
 
-Every agent-facing command prints compact text by default (cheaper for an agent to read) or JSON with `--json`.
-The step-by-step commands (`catalog`, `extract`, `chunk`, `index`, `enrich`, `concepts`) still exist if you want to
-run or inspect one stage at a time. See `uv run books --help`.
+There are also three ready-made prompts: `research_topic`, `compare_authors` and `synthesize_book`.
+
+Everything is also a command (`uv run books search "..."`, `uv run books read ID`), so any agent with a terminal can use
+it. For Claude Code, `uv run books skill --global` installs a skill that teaches it this workflow through the commands,
+as an alternative to MCP.
+
+### See your library as a bookshelf
+
+```bash
+uv run books site --serve --open
+```
+
+Your books as 3D volumes on a shelf, with spine colours picked from the covers and thickness from the word count. Open
+one to see its thesis, what it's good for and which other books it shares ideas with. You can mark what you're reading
+and what you've finished.
+
+## What it costs
+
+The code is free. You pay Google directly for what your library uses. At the prices of December 2026:
+
+| | Cost |
+|---|---|
+| Making books searchable | About $0.03 per book, once |
+| Summaries, figure data, concept map (`--yes`) | About $0.33 per book, once |
+| Each search | A tiny fraction of a cent |
+
+These are estimates from my 24 books (about 9,900 passages); long or chart-heavy books cost more. Re-runs only pay for
+what changed. Summaries cost half as much through the slower batch route: `uv run books enrich submit --kind chapter --yes`
+(also `figure` and `book`), then `uv run books enrich collect --wait`.
+
+## Privacy
+
+- **Your books stay in your folder.** `books/`, `data/` (which holds their full text) and `.env` are all ignored by git.
+  Never commit or publish them.
+- **Building sends text to Google.** Making books searchable sends their passages to the Gemini API, and `--yes` also sends
+  figures and chapters. **Use a key with billing turned on:** on the free tier, [Google's terms](https://ai.google.dev/gemini-api/terms)
+  let it use what you send to improve its products.
+- **Chatting sends passages to your AI app.** Whatever the agent reads goes to the company behind it, like anything
+  else you type there.
+- **The MCP server is local.** `books mcp` opens no network port: only the app that started it can talk to it. It's read-only.
+- This tool doesn't remove DRM. Only use it with books you have the right to use this way.
 
 ## How it works
 
-| Stage | What happens | Output (in `data/`) |
-|---|---|---|
-| 0. Catalog | Reads Calibre's `metadata.db` (read-only) | `catalog.json` |
-| 1. Extract | Tries every format of each book, scores how well each splits into chapters, keeps the best. Saves figures; turns MathML into LaTeX | `books/<id>/sections/*.md`, `figures/` |
-| 2. Chunk | ~400-word passages that never cross a chapter. Figures stay with their captions | `books/<id>/chunks.jsonl` |
-| 3. Index | SQLite FTS5 (keyword) + [bge-m3](https://huggingface.co/BAAI/bge-m3) vectors (meaning), merged with Reciprocal Rank Fusion | `index.sqlite` |
-| 4. Enrich *(paid)* | Claude Haiku: figure data, chapter and book cards (structured JSON) | `books/<id>/enrich/` |
-| 5. Access | `library.py` holds the tools; the CLI, the server and the skill are thin layers over it | |
-| 6. Evaluate | A frozen test set, hit@k / MRR, an LLM judge | `evals/` |
-
-The design choices (why one SQLite file, why chunks never cross chapters, why a small model writes the summaries)
-are explained in the build log, [`docs/workflow.html`](docs/workflow.html).
-
-### Use it from other agents or code
-
-- **Any agent with a shell:** the CLI works the same way (`--json` for programs).
-- **Python:** `from bookshelf import library; library.search("...")`. Every tool returns plain dicts.
-- **HTTP** (while `books serve` runs): `POST http://127.0.0.1:8765/tool/<name>` with JSON arguments. Requests from web
-  browsers are refused.
-
-## Evaluate search on your library
-
-```bash
-uv run books eval questions --yes   # Haiku writes 6 test questions per book (a few cents)
-uv run books eval judge --yes       # Haiku grades the top results, blind to the expected answer (cents)
-uv run books eval run               # free: scores keyword / semantic / hybrid -> data/evals/report.json
+```
+Calibre library → chapters → ~400-word passages → search index → summaries and concept map → MCP / command line
 ```
 
-Re-run `books eval run` after any change to search, and compare. On the author's 24 books, hybrid search puts the
-right passage in the top 5 **88%** of the time and in the top 10 **92%** of the time. Synthetic questions are cleaner
-than real ones, so add your own questions for a realistic picture.
+| Stage | What happens |
+|---|---|
+| Catalog | Reads Calibre's database |
+| Extract | Tries every format you have of a book (EPUB, PDF, MOBI, AZW3) and keeps the one that splits best into chapters |
+| Chunk | Cuts ~400-word passages that never cross a chapter. Each gets a stable id, which is its citation |
+| Index | One SQLite file: keyword search (FTS5) plus vectors (sqlite-vec), merged with Reciprocal Rank Fusion |
+| Enrich | A small, cheap model writes the figure data, chapter cards and book cards |
+| Access | The MCP server and the commands are thin layers over the same functions, so they give the same answers |
 
-## Configuration
+The small model only *labels and sorts*, so that the strong model you talk to can find things quickly. Its summaries can
+be wrong, which is why agents are told to use them for navigation and quote only from `read`.
 
-| Variable | Default | |
+### From PyTorch to Gemini
+
+Search by meaning needs an embedding model, which turns each passage into a list of numbers so that similar ideas land
+close together. The first version ran one on my own laptop: [bge-m3](https://huggingface.co/BAAI/bge-m3) on PyTorch. It worked,
+and it was fully private. It also meant about 6 GB of downloads and roughly 50 seconds of loading before the first search, or a
+server left running to avoid that.
+
+Then I wanted to ask my library things from my phone, and a 2.3 GB model was too much to carry around. I had a frozen set
+of 123 test questions, each with a known right passage, so I could measure the switch to Google's `gemini-embedding-001`
+instead of guessing:
+
+| Default (hybrid) search, same 123 questions | bge-m3, on my laptop | Gemini |
 |---|---|---|
-| `BOOKS_LIBRARY` | `./books` | Your Calibre library folder (read-only) |
-| `BOOKS_DATA` | `./data` | Where everything derived is written. Delete it to start over |
-| `ANTHROPIC_API_KEY` | read from `.env` | Only for the paid steps and evals |
+| Right passage is the first result | 67% | **72%** |
+| Right passage is in the top 5 | 88% | **91%** |
+| Right passage is in the top 10 | 92% | **97%** |
+| Questions reworded in everyday language, top 5 (meaning search only) | 80% | **93%** |
+| Search from a cold start | ~50 s | **~2 s** |
+| Models and PyTorch to download | ~6 GB | **none** |
 
-Fix wrong Calibre metadata (authors, titles, languages) in `metadata_overrides.json`, keyed by book id. The language
-matters: it decides which books get cross-language test questions.
+The biggest gain is on reworded questions, which is how people actually ask about a book they half remember. The trade-off
+is real, though: passages now go to Google when you build, where before they never left the laptop.
 
-## Privacy and copyright
+Newer wasn't automatically better, either. `gemini-embedding-2` scored *lower* than the older model on this library (85% in the top 5).
 
-- `data/` holds the **full text of your books**. It's gitignored: never commit it or publish it. The same goes for
-  your Calibre library.
-- Search and embeddings run locally. Text leaves your machine only in the optional Haiku steps (`build --yes`,
-  `eval questions`, `eval judge`), which send passages to the Anthropic API.
-- The tool only reads DRM-free files. It doesn't remove DRM.
+The test questions were written by an AI from the passages themselves, so they're cleaner than real ones. Treat these
+numbers as a comparison, not a promise. You can run the same test on your own books:
+
+```bash
+uv run books eval questions --yes   # write test questions from your library (cents)
+uv run books eval run               # score keyword, meaning and hybrid search
+```
+
+[`docs/workflow.html`](docs/workflow.html) is the build log of the original local version, with the decisions behind each stage
+and what broke. Download it and open it in a browser.
+
+## Everyday use
+
+**Add a book:** add it in Calibre, copy the library over `books/` again (unless you use `BOOKS_LIBRARY`), then run
+`uv run books build --yes`. It skips everything that hasn't changed. Restart your AI app afterwards.
+
+**Fix a wrong title or author:** edit `metadata_overrides.json`, keyed by book id (`uv run books list` shows the ids). The file comes
+with fixes for my books; replace its contents with `{}`. Entries for books you don't have are ignored.
+
+**Settings** go in `.env`:
+
+| Setting | Default | |
+|---|---|---|
+| `GEMINI_API_KEY` | none | Search by meaning, and the summaries |
+| `BOOKS_LIBRARY` | `./books` | Your Calibre library |
+| `BOOKS_DATA` | `./data` | Everything the tool generates; delete it to start over |
+
+Environment variables work too, but MCP apps usually don't pass them on, so `.env` is the safer place.
+
+Run `uv run books --help` for every command.
+
+## Use it from your phone (advanced)
+
+`books mcp` only works on the computer that has your books. To reach them from anywhere, you can host **your own private
+copy** on Google Cloud. That's how I use it from my phone. You'll need to be comfortable with Google Cloud, and you're
+responsible for its bill and its security.
+
+- `uv sync --extra cloud` installs the extra packages.
+- `uv run books publish` uploads your index to **your own private** bucket (`BOOKS_GCS_BUCKET`).
+- The [`Dockerfile`](Dockerfile) runs the server on Cloud Run. It needs `BOOKS_GCS_BUCKET`, `BASE_URL`, `ALLOWED_EMAIL`,
+  `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `JWT_SIGNING_KEY` and `GEMINI_API_KEY`. Keep the last four in Secret Manager.
+- Logins are stored in Firestore, so the project needs a Firestore database.
+
+Only the Google account in `ALLOWED_EMAIL` gets in, and the server won't start if any login setting is missing. Keep it
+that way: a public copy would be handing out the full text of your books.
 
 ## Limitations
 
-- Scanned PDFs need a text layer (OCR); there is no OCR engine built in.
-- The summaries are written by a small model and can be wrong (for example, it misnumbered some chapters). The
-  tools use them for navigation only, and the skill tells agents to quote from the text.
-- Some editions put sidebars and pull-quotes inside the main text, and they get extracted along with it.
-- Single user, local. The server is a convenience, not a service. There's one per machine (port 8765): if you keep
-  two copies, a copy only uses the server it started itself, and otherwise falls back to keyword search with a note.
-- No MCP server yet: Claude Code uses the CLI through the skill. A regular Claude chat without a shell can't use it.
+- Scanned PDFs need a text layer. There's no OCR built in.
+- Some editions mix sidebars and pull-quotes into the main text, and those get extracted with it.
+- It's built for one person's library, not for sharing one between people.
+
+This is a personal project, shared because it might be useful to you. Issues and pull requests are welcome, and I'll
+get to them when I can.
 
 ## License
 
-[MIT](LICENSE) for the code. The license covers this software only: it gives no rights to any book you process
-with it.
+[MIT](LICENSE) for the code. It gives no rights to any book you process with it.

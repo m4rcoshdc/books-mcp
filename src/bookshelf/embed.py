@@ -1,77 +1,111 @@
-"""Embeddings with BAAI/bge-m3 (multilingual, 1024 dims), run locally: on the
-GPU in half precision when CUDA is available (~26 chunks/s on an RTX 3050 Ti),
-otherwise on the CPU (~1.4 chunks/s).
+"""Embeddings with Google's gemini-embedding-001 (multilingual, 768 dims, L2-normalized).
 
-Vectors are cached by a hash of (model, text) in data/cache/embeddings.sqlite,
-so rebuilding the index only embeds chunks whose text actually changed.
+Uses the paid Gemini API (private, no training) so local CLI and Cloud Run produce
+bit-for-bit identical vectors with no PyTorch or GPU cold start.
+
+Vectors are cached by a hash of (model, dims, task_type, text) in
+data/cache/embeddings.sqlite, so rebuilding the index only embeds changed chunks.
 """
 
 import hashlib
+import re
 import sqlite3
 import time
 from collections.abc import Callable
 
 import numpy as np
 
-from .config import CACHE_DIR
+from .config import CACHE_DIR, get_secret
 
-MODEL = "BAAI/bge-m3"
-REVISION = "5617a9f61b028005a4858fdac845db406aefb181"
-DIMS = 1024
-MAX_TOKENS = 1024  # our chunks are ~400-600 words; the model allows up to 8192
+MODEL = "gemini-embedding-001"
+REVISION = "768d"
+DIMS = 768
+MAX_TOKENS = 2048  # gemini-embedding-001 supports up to 2,048 tokens; chunks are ~400-633 words
 CACHE_FILE = CACHE_DIR / "embeddings.sqlite"
 
-_model = None
+# Paid Tier 1 pacing: ~0.8 s per 50-chunk batch stays smoothly under the TPM cap.
+_BATCH_INTERVAL_S = 0.8
+
+_client = None
+
+
+def ready() -> bool:
+    """True when GEMINI_API_KEY is available (no local model load needed)."""
+    return bool(get_secret("GEMINI_API_KEY"))
 
 
 def device() -> str:
-    """GPU (half precision) when available, else CPU (full precision)."""
-    import torch
-
-    return "cuda" if torch.cuda.is_available() else "cpu"
+    return "gemini-api"
 
 
 def precision() -> str:
-    return "fp16" if device() == "cuda" else "fp32"
+    return f"{DIMS}d"
+
+
+def _get_client():
+    global _client
+    if _client is None:
+        from google import genai
+
+        key = get_secret("GEMINI_API_KEY")
+        if not key:
+            raise RuntimeError("No GEMINI_API_KEY: set it in the environment or in .env in the project root")
+        _client = genai.Client(api_key=key)
+    return _client
 
 
 def load_model():
-    """Load bge-m3 from the local Hugging Face cache (scripts/download_model.py)."""
-    global _model
-    if _model is None:
-        from huggingface_hub import snapshot_download
-        from sentence_transformers import SentenceTransformer
-
-        # Same file selection as scripts/download_model.py (PyTorch weights, no ONNX copy).
-        path = snapshot_download(MODEL, revision=REVISION, local_files_only=True,
-                                 allow_patterns=["*.json", "pytorch_model.bin", "sentencepiece.bpe.model", "1_Pooling/*"],
-                                 ignore_patterns=["onnx/*"])
-        _model = SentenceTransformer(path, device=device())
-        if device() == "cuda":
-            _model.half()  # 4 GB laptop GPU: full-precision weights alone would take 2.3 GB
-        _model.max_seq_length = MAX_TOKENS
-    return _model
+    """Backwards-compatible warm-up hook (used by `books serve`)."""
+    return _get_client()
 
 
-def encode(texts: list[str], batch_size: int = 8) -> np.ndarray:
-    """Encode; on a GPU out-of-memory error, retry with half the batch size."""
-    import torch
+def _l2_normalize(arr: np.ndarray) -> np.ndarray:
+    """gemini-embedding-001 returns non-unit vectors at truncated Matryoshka dims (768d); normalize."""
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    return (arr / np.maximum(norms, 1e-12)).astype(np.float32)
 
-    while True:
+
+def _embed_batch(texts: list[str], task_type: str) -> np.ndarray:
+    from google.genai import types
+
+    api = _get_client()
+    # Wrap each string in its own Content so multimodal Gemini embedding models never merge parts.
+    contents = [types.Content(parts=[types.Part.from_text(text=t)]) for t in texts]
+    cfg = types.EmbedContentConfig(task_type=task_type, output_dimensionality=DIMS)
+    for attempt in range(12):
         try:
-            return load_model().encode(
-                texts, batch_size=batch_size, normalize_embeddings=True, convert_to_numpy=True
-            ).astype(np.float32)
-        except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
-            if batch_size == 1:
+            resp = api.models.embed_content(model=MODEL, contents=contents, config=cfg)
+            if len(resp.embeddings) != len(texts):
+                raise RuntimeError(f"Expected {len(texts)} embeddings, got {len(resp.embeddings)}")
+            arr = np.array([e.values for e in resp.embeddings], dtype=np.float32)
+            return _l2_normalize(arr)
+        except Exception as exc:
+            if attempt == 11:
                 raise
-            batch_size //= 2
+            msg = str(exc)
+            m = re.search(r"retry in (\d+(?:\.\d+)?)s", msg, re.I)
+            wait = min(65.0, float(m.group(1)) + 2.0) if m else min(60.0, 2.0 * (attempt + 1))
+            time.sleep(wait)
+    raise RuntimeError("unreachable")
+
+
+def encode(texts: list[str], batch_size: int = 50, task_type: str = "RETRIEVAL_QUERY") -> np.ndarray:
+    """Encode texts into L2-normalized float32 vectors of shape (len(texts), DIMS)."""
+    if not texts:
+        return np.zeros((0, DIMS), dtype=np.float32)
+    parts = []
+    for i in range(0, len(texts), batch_size):
+        tb = time.time()
+        parts.append(_embed_batch(texts[i : i + batch_size], task_type=task_type))
+        if i + batch_size < len(texts):
+            dt = time.time() - tb
+            if dt < _BATCH_INTERVAL_S:
+                time.sleep(_BATCH_INTERVAL_S - dt)
+    return np.vstack(parts)
 
 
 def text_hash(text: str) -> str:
-    # Precision is part of the key so fp16 (GPU) and fp32 (CPU) vectors never mix.
-    key = f"{MODEL}@{REVISION}|{MAX_TOKENS}|{precision()}|{text}"
+    key = f"{MODEL}|{DIMS}|RETRIEVAL_DOCUMENT|{text}"
     return hashlib.sha1(key.encode("utf-8")).hexdigest()
 
 
@@ -94,22 +128,27 @@ def cached_vectors(hashes: list[str]) -> dict[str, bytes]:
 
 
 def embed_missing(items: list[tuple[str, str]], progress: Callable[[int, int, float], None] | None = None,
-                  batch: int = 32) -> int:
+                  batch: int = 50) -> int:
     """items: (hash, text). Embeds those not in the cache, saving every batch so an
     interrupted run resumes where it stopped. Returns how many were embedded."""
     have = cached_vectors([h for h, _ in items])
     todo = [(h, t) for h, t in items if h not in have]
-    # Similar lengths in one batch waste less padding work.
-    todo.sort(key=lambda x: len(x[1]))
+    if not todo:
+        return 0
     db = _cache()
     start = time.time()
     for i in range(0, len(todo), batch):
+        tb = time.time()
         part = todo[i : i + batch]
-        vecs = encode([t for _, t in part], batch_size=16 if device() == "cuda" else 8)
+        vecs = _embed_batch([t for _, t in part], task_type="RETRIEVAL_DOCUMENT")
         db.executemany("INSERT OR REPLACE INTO vectors VALUES (?, ?)",
                        [(h, v.tobytes()) for (h, _), v in zip(part, vecs)])
         db.commit()
         if progress:
             progress(i + len(part), len(todo), time.time() - start)
+        if i + batch < len(todo):
+            dt = time.time() - tb
+            if dt < _BATCH_INTERVAL_S:
+                time.sleep(_BATCH_INTERVAL_S - dt)
     db.close()
     return len(todo)

@@ -1,7 +1,7 @@
 """Phase 4d: concept map across books, from the chapter cards (no LLM calls).
 
 1. Collect every concept name from every chapter card, with book, section, role.
-2. Embed the distinct names with the local bge-m3 model.
+2. Embed the distinct names with Gemini.
 3. Group names that mean the same thing (cosine similarity >= THRESHOLD),
    greedily, most frequent name first; the most frequent name labels the group.
 4. Write data/concepts.json: each concept with its aliases and where it occurs,
@@ -19,11 +19,12 @@ from .catalog import load_catalog
 from .config import DATA
 from .enrich import load_results
 
-# bge-m3 cosine. At 0.86 "leverage" merged with "leverage point" (0.867), with the
-# same score as the good merge "feedback loop" ~ "reinforcing feedback loop" (0.865).
-# A false link misleads an agent more than a missed one, so stay strict: 0.90 keeps
-# spelling variants (0.94-0.96) together and keeps distinct ideas apart.
-THRESHOLD = 0.90
+# gemini-embedding-001 cosine. It scores short phrases much higher than bge-m3 did (where
+# 0.90 was right): "inflation" ~ "deflation" is 0.911, "leverage" ~ "leverage point" 0.933,
+# "technological change" ~ "technological revolution" 0.968. A false link misleads an agent
+# more than a missed one, so stay strict: 0.97 keeps spelling variants (0.978-0.986)
+# together and distinct ideas apart. Re-measure this whenever the embedding model changes.
+THRESHOLD = 0.97
 CONCEPTS_FILE = DATA / "concepts.json"
 
 
@@ -44,7 +45,7 @@ def build(threshold: float = THRESHOLD) -> dict:
 
     freq = Counter(m[0] for m in mentions)
     names = [n for n, _ in freq.most_common()]
-    vecs = emb.encode(names, batch_size=64)  # normalised, so dot product = cosine
+    vecs = emb.encode(names, batch_size=50, task_type="SEMANTIC_SIMILARITY")  # normalised, so dot product = cosine
 
     canon_of: dict[str, str] = {}
     centers: list[np.ndarray] = []

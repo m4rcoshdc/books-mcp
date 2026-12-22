@@ -1,4 +1,7 @@
-"""Download the bge-m3 embedding model (PyTorch weights only, ~2.3 GB) into the
+"""HISTORY: the first version embedded locally with this model. Not needed any more
+(see "From PyTorch to Gemini" in the README). Needs `uv sync --extra legacy`.
+
+Download the bge-m3 embedding model (PyTorch weights only, ~2.3 GB) into the
 Hugging Face cache, then embed one sentence as a smoke test.
 
     uv run python scripts/download_model.py

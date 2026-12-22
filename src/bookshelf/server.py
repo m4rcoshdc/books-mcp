@@ -1,9 +1,8 @@
-"""`books serve`: a small local HTTP server that keeps bge-m3 loaded.
+"""`books serve`: the library's tools over a small local HTTP server, for scripts.
 
-Why: starting Python, importing PyTorch and loading the model takes ~50 s, while
-embedding one question takes ~0.06 s. A process that stays up pays the 50 s once.
-The CLI checks for this server and sends meaning searches to it; every other
-tool is fast without it.
+It was built to keep a local embedding model (bge-m3) warm, which took ~50 s to
+load. Embeddings now come from the Gemini API, so the CLI and `books mcp` don't
+need it: it's an optional convenience.
 
 Safety: it listens on 127.0.0.1 only (never the network), is read-only, and
 refuses requests that come from a web browser (they carry an Origin header),
@@ -80,8 +79,7 @@ def run(log=print) -> None:
         log(f"Already running on {lib.SERVER_HOST}:{lib.SERVER_PORT}{other}.")
         return
     t = time.time()
-    log("Loading bge-m3 (about a minute)...")
-    emb.encode(["warm-up"])  # first call also initialises the CUDA kernels
+    emb.encode(["warm-up"])  # opens the API connection, and fails early on a bad key
     lib._catalog()
     lib._chunk_counts()
     httpd = HTTPServer((lib.SERVER_HOST, lib.SERVER_PORT), _Handler)
@@ -108,7 +106,7 @@ def _call(method: str, path: str) -> dict | None:
 def status() -> str:
     h = _call("GET", "/health")
     if not h:
-        return "Not running. Start it with `books serve` (meaning search falls back to keyword meanwhile)."
+        return "Not running (optional: the CLI and `books mcp` work without it)."
     if h.get("data") != lib.DATA_ID:
         return (f"A server for ANOTHER library is running ({h.get('data', '?')}). This library uses keyword search "
                 "until it's stopped (`books serve --stop` from that copy) and `books serve` is run here.")

@@ -1,5 +1,12 @@
-﻿# Secrets: the Anthropic API key lives here, never in git.
+﻿# Secrets: API keys live here, never in git.
 .env
+.env.*
+!.env.example
+client_secret*.json
+*credentials*.json
+*service-account*.json
+*.pem
+*.key
 
 .venv/
 __pycache__/
@@ -16,5 +23,8 @@ __pycache__/
 # Personal reading log, set from the shelf page.
 /reading.json
 /reading.tmp
+# Private notes: this person's cloud project, addresses and hosting plan.
+/CLAUDE.local.md
+/docs/online-plan*.html
 # Claude Code's local settings.
 /.claude/settings.local.json
