@@ -39,7 +39,7 @@ It runs on your computer, with your books and your own API key. There's no servi
 ## Get started
 
 You need [uv](https://docs.astral.sh/uv/) (it installs Python and everything else), [Calibre](https://calibre-ebook.com)
-with a library of books, and a [Gemini API key](https://aistudio.google.com/apikey) for search by meaning.
+with a library of books, and a [Gemini API key](https://aistudio.google.com/apikey) to build and search your library.
 
 **1. Download it**
 
@@ -52,16 +52,25 @@ uv sync
 **2. Add your Calibre library.** Copy the whole library folder (the one with `metadata.db` in it) into this folder and
 name it `books`. Or leave it where it is and set `BOOKS_LIBRARY` to its path in `.env` (next step). Your library is only ever read, never changed.
 
-**3. Add your key.** Copy `.env.example` to `.env` and paste your Gemini key into it. Git ignores that file.
+**3. Connect it to Gemini.** The build uses Google's models to read your books, so this comes first. Create a
+[Gemini API key](https://aistudio.google.com/apikey) with billing turned on, copy `.env.example` to `.env`, and paste the key into it:
 
-**4. Build**
-
-```bash
-uv run books build          # read, split and index your books
-uv run books build --yes    # also write the summaries, figure data and concept map (recommended)
+```
+GEMINI_API_KEY=your-key-here
 ```
 
-Without `--yes`, it prints what the summaries would cost before you decide. See [what it costs](#what-it-costs).
+Git ignores that file.
+
+**4. Build your library**
+
+```bash
+uv run books build --yes
+```
+
+This splits your books into passages, makes them searchable, writes the chapter and book summaries, turns figures into data
+and links ideas across books. `--yes` confirms that you're fine with [what it costs](#what-it-costs). To see the price of the
+summaries first, run it without `--yes`: it does the search part (about $0.03 per book), shows the price and stops. Run it again
+with `--yes` to finish the build.
 
 **5. Connect your AI**
 
@@ -77,9 +86,6 @@ claude mcp add --scope user books -- uv run --project "/full/path/to/books-cli" 
 *Any other MCP app:* use the command and arguments that `books mcp --config` prints.
 
 Now ask it something about your books.
-
-> **No API key?** `uv run books build --no-embed` gives you keyword search, for free, with nothing leaving your computer
-> at build time. You lose search by meaning, summaries and the concept map.
 
 > Built and tested on Windows 11. macOS and Linux should work but haven't been tested: please open an issue if something breaks.
 
@@ -120,7 +126,7 @@ The code is free. You pay Google directly for what your library uses. At the pri
 | | Cost |
 |---|---|
 | Making books searchable | About $0.03 per book, once |
-| Summaries, figure data, concept map (`--yes`) | About $0.33 per book, once |
+| Summaries, figure data, concept map | About $0.33 per book, once |
 | Each search | A tiny fraction of a cent |
 
 These are estimates from my 24 books (about 9,900 passages); long or chart-heavy books cost more. Re-runs only pay for
@@ -131,8 +137,7 @@ what changed. Summaries cost half as much through the slower batch route: `uv ru
 
 - **Your books stay in your folder.** `books/`, `data/` (which holds their full text) and `.env` are all ignored by git.
   Never commit or publish them.
-- **Building sends text to Google.** Making books searchable sends their passages to the Gemini API, and `--yes` also sends
-  figures and chapters. **Use a key with billing turned on:** on the free tier, [Google's terms](https://ai.google.dev/gemini-api/terms)
+- **Building sends text to Google.** The build sends your books' passages, chapters and figures to the Gemini API. **Use a key with billing turned on:** on the free tier, [Google's terms](https://ai.google.dev/gemini-api/terms)
   let it use what you send to improve its products.
 - **Chatting sends passages to your AI app.** Whatever the agent reads goes to the company behind it, like anything
   else you type there.
@@ -163,11 +168,11 @@ One Gemini key covers both. There's nothing to choose or install:
 
 | Job | Model | When it runs |
 |---|---|---|
-| Search by meaning | `gemini-embedding-001` | `books build`, and once per search |
-| Summaries, chapter and book cards, figure data | `gemini-3.5-flash-lite` | Only with `books build --yes` |
+| Search by meaning | `gemini-embedding-001` | During the build, and once per search |
+| Summaries, chapter and book cards, figure data | `gemini-3.5-flash-lite` | During the build |
 
-**The summaries are optional.** Searching, reading and citing passages work without them. They're worth it, though: they're
-what tells the agent what each book argues, which chapter to open and what a chart shows, and the concept map is built from them.
+The summaries are what make the agent a good reading partner. They tell it what each book argues, which chapter to open and what
+a chart shows, and the concept map is built from them.
 
 You don't need an expensive model for this. The cards for my own 24 books were written by another small one, Claude Haiku 5.5,
 for **$1.96 in total**: 857 figures, 923 chapter cards and 24 book cards. The tool has since moved to Gemini
@@ -221,7 +226,7 @@ with fixes for my books; replace its contents with `{}`. Entries for books you d
 
 | Setting | Default | |
 |---|---|---|
-| `GEMINI_API_KEY` | none | Search by meaning, and the summaries |
+| `GEMINI_API_KEY` | none (required) | Building and searching your library |
 | `BOOKS_LIBRARY` | `./books` | Your Calibre library |
 | `BOOKS_DATA` | `./data` | Everything the tool generates; delete it to start over |
 

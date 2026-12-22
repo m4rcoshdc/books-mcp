@@ -20,15 +20,14 @@ for stream in (sys.stdout, sys.stderr):
 @app.command()
 def build(
     books: list[str] = typer.Argument(None, help="Book ids (default: the whole library)"),
-    yes: bool = typer.Option(False, "--yes", help="Also run the paid Gemini steps (figures, chapter and book cards)"),
+    yes: bool = typer.Option(False, "--yes", help="Accept the cost and run the full build, including summaries and figure data"),
     no_embed: bool = typer.Option(False, "--no-embed", help="Keyword search only: skip embedding"),
     publish_cloud: bool = typer.Option(False, "--publish", help="Sync updated library to Google Cloud Storage at the end"),
 ):
     """The whole pipeline in one go. Re-runs only redo what changed.
 
-    Default:         catalog -> extract -> chunk -> index (embeds new passages with Gemini: cents)
-    With --yes:      + figure descriptions, chapter and book cards (Gemini), concept map
-    With --no-embed: keyword search only, no API key, nothing leaves this machine
+    books build --yes   the full build: extract, figure data, chunk, index, summaries, concept map
+    Without --yes       stops short of the summaries and shows what they will cost
     Add a new book:  books build NEW_ID --yes"""
     from . import embed as emb
     from . import enrich as en
@@ -37,8 +36,8 @@ def build(
     from . import server
 
     if (yes or not no_embed) and not emb.ready():
-        typer.secho("No GEMINI_API_KEY found. Put it in .env (copy .env.example), or run "
-                    "`books build --no-embed` for keyword search without a key.", fg="red", err=True)
+        typer.secho("No GEMINI_API_KEY found. Connect Gemini first: copy .env.example to .env, paste your key "
+                    "(https://aistudio.google.com/apikey), then run `books build --yes`.", fg="red", err=True)
         raise typer.Exit(1)
 
     def step(title):
@@ -114,7 +113,7 @@ def build(
 
     step("done")
     if pending_usd:
-        typer.echo(f"Search works now. The summary steps would cost ~${pending_usd:.2f}: re-run with --yes to add them.")
+        typer.echo(f"NOT FINISHED: the summaries are still missing (~${pending_usd:.2f}). Run `books build --yes` to complete the build.")
     typer.echo("Next: `books mcp --config` (connect Claude Desktop and other MCP apps), `books skill` (Claude Code)"
                + (", and restart the server you had running." if restart else "."))
 
