@@ -1,4 +1,4 @@
-# Books CLI
+# Books MCP
 
 **Read your books with an AI that has actually read them.**
 
